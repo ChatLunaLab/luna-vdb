@@ -17,51 +17,121 @@
     "chatluna"
   ],
   "license": "MIT",
-  "main": "./pkg/nodejs/luna_vdb.js",
-  "types": "./pkg/nodejs/luna_vdb.d.ts",
+  "main": "./js/node.cjs",
+  "types": "./js/node.d.cts",
   "exports": {
     ".": {
       "node": {
-        "types": "./pkg/nodejs/luna_vdb.d.ts",
-        "default": "./pkg/nodejs/luna_vdb.js"
+        "import": {
+          "types": "./js/node.d.mts",
+          "default": "./js/node.mjs"
+        },
+        "require": {
+          "types": "./js/node.d.cts",
+          "default": "./js/node.cjs"
+        },
+        "default": {
+          "types": "./js/node.d.cts",
+          "default": "./js/node.cjs"
+        }
       },
       "browser": {
-        "types": "./pkg/web/luna_vdb.d.ts",
-        "default": "./pkg/web/luna_vdb.js"
+        "types": "./js/web.d.mts",
+        "default": "./js/web.mjs"
       },
       "import": {
-        "types": "./pkg/web/luna_vdb.d.ts",
-        "default": "./pkg/web/luna_vdb.js"
+        "types": "./js/node.d.mts",
+        "default": "./js/node.mjs"
       },
       "require": {
-        "types": "./pkg/nodejs/luna_vdb.d.ts",
-        "default": "./pkg/nodejs/luna_vdb.js"
+        "types": "./js/node.d.cts",
+        "default": "./js/node.cjs"
+      },
+      "default": {
+        "types": "./js/node.d.cts",
+        "default": "./js/node.cjs"
       }
     },
     "./web": {
-      "types": "./pkg/web/luna_vdb.d.ts",
-      "default": "./pkg/web/luna_vdb.js"
+      "types": "./js/web.d.mts",
+      "default": "./js/web.mjs"
+    },
+    "./web-scalar": {
+      "types": "./js/web-scalar.d.mts",
+      "default": "./js/web-scalar.mjs"
     },
     "./node": {
-      "types": "./pkg/nodejs/luna_vdb.d.ts",
-      "default": "./pkg/nodejs/luna_vdb.js"
+      "import": {
+        "types": "./js/node.d.mts",
+        "default": "./js/node.mjs"
+      },
+      "require": {
+        "types": "./js/node.d.cts",
+        "default": "./js/node.cjs"
+      },
+      "default": {
+        "types": "./js/node.d.cts",
+        "default": "./js/node.cjs"
+      }
+    },
+    "./worker": {
+      "import": {
+        "types": "./js/worker.d.mts",
+        "default": "./js/worker.mjs"
+      },
+      "require": {
+        "types": "./js/worker.d.cts",
+        "default": "./js/worker.cjs"
+      },
+      "default": {
+        "types": "./js/worker.d.cts",
+        "default": "./js/worker.cjs"
+      }
+    },
+    "./store": {
+      "import": {
+        "types": "./js/store.d.mts",
+        "default": "./js/store.mjs"
+      },
+      "require": {
+        "types": "./js/store.d.cts",
+        "default": "./js/store.cjs"
+      },
+      "default": {
+        "types": "./js/store.d.cts",
+        "default": "./js/store.cjs"
+      }
     },
     "./scalar": {
       "node": {
-        "types": "./pkg/nodejs-scalar/luna_vdb.d.ts",
-        "default": "./pkg/nodejs-scalar/luna_vdb.js"
+        "import": {
+          "types": "./js/node-scalar.d.mts",
+          "default": "./js/node-scalar.mjs"
+        },
+        "require": {
+          "types": "./js/node-scalar.d.cts",
+          "default": "./js/node-scalar.cjs"
+        },
+        "default": {
+          "types": "./js/node-scalar.d.cts",
+          "default": "./js/node-scalar.cjs"
+        }
       },
       "browser": {
-        "types": "./pkg/web-scalar/luna_vdb.d.ts",
-        "default": "./pkg/web-scalar/luna_vdb.js"
+        "types": "./js/web-scalar.d.mts",
+        "default": "./js/web-scalar.mjs"
       },
       "import": {
-        "types": "./pkg/web-scalar/luna_vdb.d.ts",
-        "default": "./pkg/web-scalar/luna_vdb.js"
+        "types": "./js/node-scalar.d.mts",
+        "default": "./js/node-scalar.mjs"
       },
       "require": {
-        "types": "./pkg/nodejs-scalar/luna_vdb.d.ts",
-        "default": "./pkg/nodejs-scalar/luna_vdb.js"
+        "types": "./js/node-scalar.d.cts",
+        "default": "./js/node-scalar.cjs"
+      },
+      "default": {
+        "types": "./js/node-scalar.d.cts",
+        "default": "./js/node-scalar.cjs"
       }
     },
     "./pkg/*": "./pkg/*",
@@ -71,9 +141,10 @@
     "build": "./scripts/build.sh",
     "test": "run-s test:native test:js",
     "test:native": "cargo test --all-features",
-    "test:js": "run-s test:js:node test:js:browser",
+    "test:js": "run-s test:js:node test:js:browser test:js:runtime",
     "test:js:node": "node tests/js/smoke.mjs",
     "test:js:browser": "node tests/js/smoke-browser.mjs",
+    "test:js:runtime": "node tests/js/runtime.mjs",
     "test:wasm": "run-s test:wasm:node test:wasm:chrome",
     "test:wasm:node": "wasm-pack test --node",
     "test:wasm:chrome": "wasm-pack test --headless --chrome",
@@ -87,6 +158,7 @@
     "bump": "tsx ./scripts/bump.ts"
   },
   "files": [
+    "js/**/*",
     "pkg/**/*",
     "package.json",
     "README.md",

@@ -124,7 +124,9 @@ fn search_returns_ranked_neighbours() {
     let ids: Vec<String> = items.iter().map(|(id, _)| id.to_string()).collect();
     let engine = build(&data, &ids, IndexOptions::default());
 
-    let result = engine.search(&[0.8, 0.7, 0.6, 0.2, 0.1], 3);
+    let result = engine
+        .search(&[0.8, 0.7, 0.6, 0.2, 0.1], 3)
+        .expect("search");
     assert_eq!(result.neighbors.len(), 3);
     assert_eq!(result.neighbors[0].id, "cat");
     assert_eq!(result.neighbors[1].id, "dog");
@@ -135,16 +137,27 @@ fn search_returns_ranked_neighbours() {
     assert!(result.neighbors[1].distance < result.neighbors[2].distance);
 
     // An exact query returns its own vector at distance ~0.
-    let exact = engine.search(&[0.8, 0.7, 0.6, 0.2, 0.1], 1);
+    let exact = engine
+        .search(&[0.8, 0.7, 0.6, 0.2, 0.1], 1)
+        .expect("search");
     assert_eq!(exact.neighbors[0].id, "cat");
     assert!(exact.neighbors[0].distance < 1e-6);
 
-    let negative = engine.search(&[-0.1, -0.2, -0.3, -0.8, -0.9], 1);
+    let negative = engine
+        .search(&[-0.1, -0.2, -0.3, -0.8, -0.9], 1)
+        .expect("search");
     assert_eq!(negative.neighbors[0].id, "car");
     assert!(negative.neighbors[0].distance < 1e-6);
 
     // k beyond the corpus is clamped, not padded.
-    assert_eq!(engine.search(&[0.0; 5], 10).neighbors.len(), 5);
+    assert_eq!(
+        engine
+            .search(&[0.0; 5], 10)
+            .expect("search")
+            .neighbors
+            .len(),
+        5
+    );
 }
 
 #[test]
@@ -158,7 +171,7 @@ fn boundary_and_zero_queries() {
         vec![f32::MAX; 8],
         vec![f32::MIN; 8],
     ] {
-        let result = engine.search(&query, 5);
+        let result = engine.search(&query, 5).expect("search");
         assert_eq!(result.neighbors.len(), 5);
 
         for neighbor in &result.neighbors {
@@ -173,13 +186,20 @@ fn boundary_and_zero_queries() {
 fn empty_engine_behaviour() {
     let engine = Engine::new(IndexOptions::default());
 
-    let result = engine.search(&[0.1, 0.2, 0.3], 5);
+    let result = engine.search(&[0.1, 0.2, 0.3], 5).expect("search");
     assert_eq!(result.neighbors.len(), 0);
     assert!(result.exact);
     assert_eq!(result.candidates_scored, 0);
 
     // k = 0 is a no-op, not an error.
-    assert_eq!(engine.search(&[0.1, 0.2, 0.3], 0).neighbors.len(), 0);
+    assert_eq!(
+        engine
+            .search(&[0.1, 0.2, 0.3], 0)
+            .expect("search")
+            .neighbors
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -190,7 +210,7 @@ fn single_vector_engine() {
         IndexOptions::default(),
     );
 
-    let result = engine.search(&[1.0, 2.0, 3.0], 1);
+    let result = engine.search(&[1.0, 2.0, 3.0], 1).expect("search");
     assert_eq!(result.neighbors.len(), 1);
     assert_eq!(result.neighbors[0].id, "single");
     assert!(result.neighbors[0].distance < 1e-6);
@@ -219,7 +239,14 @@ fn large_corpus_add() {
     assert_eq!(engine.len(), 1000);
     assert_eq!(engine.dim(), 128);
 
-    assert_eq!(engine.search(&vec![0.5; 128], 10).neighbors.len(), 10);
+    assert_eq!(
+        engine
+            .search(&vec![0.5; 128], 10)
+            .expect("search")
+            .neighbors
+            .len(),
+        10
+    );
 
     // REGRESSION: the old engine retrained k-means over every vector on every
     // insert, which made this ingest quadratic.
@@ -231,7 +258,7 @@ fn large_corpus_add() {
 
     // Every added vector is retrievable.
     for (i, vector) in extra.iter().enumerate().take(10) {
-        let found = engine.search(vector, 1);
+        let found = engine.search(vector, 1).expect("search");
         assert_eq!(found.neighbors[0].id, format!("extra-{i}"));
     }
 }
@@ -262,7 +289,10 @@ fn dynamic_operations() {
         .take(32)
         .collect();
 
-    assert_eq!(engine.search(&query, 20).neighbors.len(), 20);
+    assert_eq!(
+        engine.search(&query, 20).expect("search").neighbors.len(),
+        20
+    );
 }
 
 #[test]
@@ -274,7 +304,14 @@ fn clear_resets_and_stays_usable() {
     assert_eq!(engine.len(), 0);
     assert_eq!(engine.dim(), 0);
     assert!(!engine.is_indexed());
-    assert_eq!(engine.search(&[0.0; 16], 5).neighbors.len(), 0);
+    assert_eq!(
+        engine
+            .search(&[0.0; 16], 5)
+            .expect("search")
+            .neighbors
+            .len(),
+        0
+    );
 
     // REGRESSION: the old `clear` left the dimension at 0 but kept the IVF
     // structures, so the next `add` trained against stale centroids.
@@ -284,7 +321,10 @@ fn clear_resets_and_stays_usable() {
 
     assert_eq!(engine.len(), 1);
     assert_eq!(engine.dim(), 16);
-    assert_eq!(engine.search(&[1.0; 16], 1).neighbors[0].id, "after-clear");
+    assert_eq!(
+        engine.search(&[1.0; 16], 1).expect("search").neighbors[0].id,
+        "after-clear"
+    );
 }
 
 #[test]
@@ -328,15 +368,15 @@ fn dimension_mismatch_is_reported() {
 }
 
 #[test]
-fn remove_unknown_id_is_reported() {
+fn remove_unknown_id_is_idempotent() {
     let mut engine = build(&corpus(10, 8, 1), &ids_of(10, "v"), fast());
 
-    let error = engine
-        .remove(&["nope".to_string()])
-        .expect_err("unknown id should error");
-    assert!(error.message.contains("not found"), "{error}");
+    engine
+        .remove(&["nope".to_string(), "v0".to_string()])
+        .expect("idempotent remove");
 
-    assert_eq!(engine.len(), 10);
+    assert_eq!(engine.len(), 9);
+    assert!(!engine.contains("v0"));
 }
 
 #[test]
@@ -370,8 +410,14 @@ fn serialization_round_trip() {
         // Identical results, not merely similar.
         for query_index in [0usize, 123, 499] {
             assert_eq!(
-                engine.search(&data[query_index], 10).neighbors,
-                restored.search(&data[query_index], 10).neighbors,
+                engine
+                    .search(&data[query_index], 10)
+                    .expect("search")
+                    .neighbors,
+                restored
+                    .search(&data[query_index], 10)
+                    .expect("search")
+                    .neighbors,
                 "query {query_index} (compressed={compressed})"
             );
         }
@@ -397,8 +443,8 @@ fn serialization_after_mutation() {
 
     let query = vec![0.1f32; 32];
     assert_eq!(
-        engine.search(&query, 10).neighbors,
-        restored.search(&query, 10).neighbors
+        engine.search(&query, 10).expect("search").neighbors,
+        restored.search(&query, 10).expect("search").neighbors
     );
 }
 
@@ -431,8 +477,8 @@ fn snapshot_of_engine_without_index_round_trips() {
     let restored = load(&engine.serialize(true).expect("serialize")).expect("load");
     assert_eq!(restored.len(), 50);
     assert_eq!(
-        engine.search(&[0.1; 16], 10).neighbors,
-        restored.search(&[0.1; 16], 10).neighbors
+        engine.search(&[0.1; 16], 10).expect("search").neighbors,
+        restored.search(&[0.1; 16], 10).expect("search").neighbors
     );
 }
 
@@ -488,7 +534,14 @@ fn corrupt_snapshots_error_without_poisoning() {
 
     // The engine is untouched, and a valid snapshot still loads.
     assert_eq!(engine.len(), 200);
-    assert_eq!(engine.search(&[0.0; 24], 5).neighbors.len(), 5);
+    assert_eq!(
+        engine
+            .search(&[0.0; 24], 5)
+            .expect("search")
+            .neighbors
+            .len(),
+        5
+    );
     assert!(load(&good).is_ok());
 }
 
@@ -576,14 +629,18 @@ fn cosine_distance_is_scale_invariant() {
     );
 
     // Same direction, 100x the magnitude.
-    let result = engine.search(&[100.0, 0.0, 0.0], 1);
+    let result = engine.search(&[100.0, 0.0, 0.0], 1).expect("search");
     assert_eq!(result.neighbors[0].id, "x");
     assert!(result.neighbors[0].distance.abs() < 1e-5);
 
     // A zero query has no direction and must not produce NaN.
-    let zero = engine.search(&[0.0, 0.0, 0.0], 2);
+    let zero = engine.search(&[0.0, 0.0, 0.0], 2).expect("search");
     assert_eq!(zero.neighbors.len(), 2);
-    assert!(zero.neighbors.iter().all(|n| !n.distance.is_nan()));
+    assert!(
+        zero.neighbors
+            .iter()
+            .all(|n| (n.distance - 1.0).abs() < 1e-6)
+    );
 }
 
 #[test]
@@ -597,7 +654,7 @@ fn dot_product_ranks_by_magnitude() {
         },
     );
 
-    let result = engine.search(&[1.0, 0.0], 2);
+    let result = engine.search(&[1.0, 0.0], 2).expect("search");
     assert_eq!(result.neighbors[0].id, "big");
     // The reported distance is the dot product, not the negated internal score.
     assert!((result.neighbors[0].distance - 5.0).abs() < 1e-5);
@@ -633,7 +690,7 @@ fn approximate_search_does_less_work_than_exact() {
     );
     assert!(engine.is_indexed());
 
-    let approx = engine.search(&[0.1; 32], 10);
+    let approx = engine.search(&[0.1; 32], 10).expect("search");
     assert!(!approx.exact);
     assert!(
         approx.candidates_scored < 3000,
@@ -642,7 +699,7 @@ fn approximate_search_does_less_work_than_exact() {
     );
     assert!(approx.cells_probed > 0);
 
-    let exact = engine.search_exact(&[0.1; 32], 10);
+    let exact = engine.search_exact(&[0.1; 32], 10).expect("search_exact");
     assert!(exact.exact);
     assert_eq!(exact.candidates_scored, 3000);
 }
@@ -670,7 +727,7 @@ fn default_search_is_approximate_fast_and_accurate_on_clustered_data() {
     let (data, queries) = data.split_at(6000);
     let engine = build(data, &ids_of(6000, "v"), fast());
 
-    let outcome = engine.search(&queries[0], 10);
+    let outcome = engine.search(&queries[0], 10).expect("search");
     assert!(!outcome.exact, "the default search is approximate");
     assert!(
         outcome.candidates_scored < 6000 / 10,
@@ -697,8 +754,8 @@ fn exact_mode_is_exact_and_prunes_on_clustered_data() {
 
     let mut scanned = 0usize;
     for row in (0..6000).step_by(250) {
-        let fast_result = engine.search(&data[row], 10);
-        let slow_result = engine.search_exact(&data[row], 10);
+        let fast_result = engine.search(&data[row], 10).expect("search");
+        let slow_result = engine.search_exact(&data[row], 10).expect("search_exact");
         assert!(fast_result.exact);
         let fast_ids: Vec<&str> = fast_result
             .neighbors
@@ -735,7 +792,7 @@ fn below_threshold_stays_exact() {
     assert!(!engine.is_indexed());
 
     // With no index, the flat scan runs and the result is exact.
-    let outcome = engine.search(&[0.0; 16], 5);
+    let outcome = engine.search(&[0.0; 16], 5).expect("search");
     assert!(outcome.exact);
 }
 
@@ -751,6 +808,7 @@ fn recall(engine: &Engine, queries: &[Vec<f32>], k: usize) -> f32 {
     for query in queries {
         let truth: HashSet<String> = engine
             .search_exact(query, k)
+            .expect("search_exact")
             .neighbors
             .into_iter()
             .map(|neighbor| neighbor.id)
@@ -758,6 +816,7 @@ fn recall(engine: &Engine, queries: &[Vec<f32>], k: usize) -> f32 {
 
         hits += engine
             .search(query, k)
+            .expect("search")
             .neighbors
             .iter()
             .filter(|neighbor| truth.contains(&neighbor.id))
@@ -883,7 +942,9 @@ fn compaction_preserves_answers() {
         survivors
             .iter()
             .copied()
-            .filter(|&row| engine.search(&data[row], 1).neighbors[0].id == ids[row])
+            .filter(|&row| {
+                engine.search(&data[row], 1).expect("search").neighbors[0].id == ids[row]
+            })
             .collect()
     };
 
@@ -920,7 +981,7 @@ fn compaction_keeps_only_live_rows() {
     assert_eq!(engine.len(), 100);
     engine.compact();
 
-    let result = engine.search(&[0.05; 16], 100);
+    let result = engine.search(&[0.05; 16], 100).expect("search");
     for neighbor in &result.neighbors {
         assert!(engine.contains(&neighbor.id), "{} is not live", neighbor.id);
     }
@@ -939,12 +1000,17 @@ fn free_functions_match_the_methods() {
     assert_eq!(size(&engine), 300);
 
     assert_eq!(
-        search(&engine, &data[7], 5).neighbors,
-        engine.search(&data[7], 5).neighbors
+        search(&engine, &data[7], 5).expect("search").neighbors,
+        engine.search(&data[7], 5).expect("search").neighbors
     );
     assert_eq!(
-        search_exact(&engine, &data[7], 5).neighbors,
-        engine.search_exact(&data[7], 5).neighbors
+        search_exact(&engine, &data[7], 5)
+            .expect("search_exact")
+            .neighbors,
+        engine
+            .search_exact(&data[7], 5)
+            .expect("search_exact")
+            .neighbors
     );
 
     add(&mut engine, "extra".to_string(), &data[0]).expect("add()");
@@ -1058,7 +1124,10 @@ fn set_nprobe_retunes_without_rebuild() {
     // Probing every cell must find a stored vector as its own nearest
     // neighbour — the cells partition the corpus, so nothing is out of reach.
     for row in [0usize, 7, 999, 1_999] {
-        assert_eq!(engine.search(&data[row], 1).neighbors[0].id, ids[row]);
+        assert_eq!(
+            engine.search(&data[row], 1).expect("search").neighbors[0].id,
+            ids[row]
+        );
     }
 
     // The value sticks as the configured one.

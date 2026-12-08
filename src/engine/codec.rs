@@ -1068,7 +1068,8 @@ mod tests {
         assert_eq!(engine.len(), 2);
         // `b` must still own `[-1, 0]`. Before the fix it was shifted onto the
         // duplicate's `[0, 1]`, one unit of cosine distance away.
-        let hit = &engine.search(&[-1.0, 0.0], 1).neighbors[0];
+        let outcome = engine.search(&[-1.0, 0.0], 1).expect("search");
+        let hit = &outcome.neighbors[0];
         assert_eq!(hit.id, "b");
         assert!(
             hit.distance.abs() < 1e-6,

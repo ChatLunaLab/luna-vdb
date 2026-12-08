@@ -290,12 +290,34 @@ fn is_resource(value: &JsValue) -> bool {
 }
 
 fn check_query(query: &[f32]) -> Result<(), JsValue> {
+    if query.is_empty() {
+        return Err(type_error("query vector is empty"));
+    }
     match query.iter().position(|value| !value.is_finite()) {
         Some(index) => Err(type_error(&format!(
             "query has a non-finite value (NaN or infinity) at index {index}"
         ))),
         None => Ok(()),
     }
+}
+
+fn decode_options_with_explicit_distance(
+    value: JsValue,
+) -> Result<(IndexOptions, Option<Distance>), JsValue> {
+    if value.is_undefined() || value.is_null() {
+        return Ok((IndexOptions::default(), None));
+    }
+    let raw: LunaOptions = decode(value, "options")?;
+    let explicit_distance = match &raw.distance {
+        Some(distance) => Some(Distance::parse(distance).ok_or_else(|| {
+            to_js(EngineError::new(format!(
+                "unknown distance {distance:?}; expected \"euclidean\", \"cosine\" or \"dot\""
+            )))
+        })?),
+        None => None,
+    };
+    let options = raw.into_engine().map_err(to_js)?;
+    Ok((options, explicit_distance))
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +406,42 @@ impl LunaVDB {
         self.engine.add_many(&items).map_err(to_js)
     }
 
-    /// Remove ids. All-or-nothing: an unknown id throws and removes nothing.
+    /// Upsert a batch (replacing existing ids cleanly, last-write-wins).
+    /// All-or-nothing: an empty vector, dimension mismatch, or non-finite value
+    /// anywhere in the batch throws and writes nothing.
+    pub fn upsert(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Resource")] resource: JsValue,
+    ) -> Result<(), JsValue> {
+        let resource: Resource = decode(resource, "resource")?;
+        let items: Vec<(String, Vec<f32>)> = resource
+            .embeddings
+            .into_iter()
+            .map(|item| (item.id, item.embeddings))
+            .collect();
+
+        self.engine.upsert_many(&items).map_err(to_js)
+    }
+
+    /// Upsert a flat row-major Float32Array batch (`ids.length * dim === data.length`).
+    /// Much faster than `upsert()` for large batches because floats copy directly
+    /// into Wasm linear memory without per-element JS reflection.
+    #[wasm_bindgen(js_name = upsertFlat)]
+    pub fn upsert_flat(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "string[]")] ids: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Float32Array")] data: JsValue,
+        dim: usize,
+    ) -> Result<(), JsValue> {
+        let ids: Vec<String> = decode(ids, "ids")?;
+        let array = data
+            .dyn_ref::<js_sys::Float32Array>()
+            .ok_or_else(|| type_error("data must be a Float32Array"))?;
+        let values = array.to_vec();
+        self.engine.upsert_flat(&ids, &values, dim).map_err(to_js)
+    }
+
+    /// Remove ids idempotently: missing or repeated ids are ignored cleanly.
     pub fn remove(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "string[]")] ids: JsValue,
@@ -399,18 +456,36 @@ impl LunaVDB {
     }
 
     /// `k` nearest neighbours of `query`. `k` larger than `size()` returns
-    /// every vector. A query containing NaN or infinity throws.
+    /// every vector. Throws on empty query, non-finite values, or dimension mismatch.
     pub fn search(&self, query: Vec<f32>, k: usize) -> Result<SearchResult, JsValue> {
         check_query(&query)?;
-        Ok(self.engine.search(&query, k).into())
+        self.engine.search(&query, k).map(Into::into).map_err(to_js)
     }
 
     /// Brute-force search, ignoring the index: the exact answer, for when
     /// recall must be 1 or for measuring what the default `search` returns.
+    /// Throws on empty query, non-finite values, or dimension mismatch.
     #[wasm_bindgen(js_name = searchExact)]
     pub fn search_exact(&self, query: Vec<f32>, k: usize) -> Result<SearchResult, JsValue> {
         check_query(&query)?;
-        Ok(self.engine.search_exact(&query, k).into())
+        self.engine
+            .search_exact(&query, k)
+            .map(Into::into)
+            .map_err(to_js)
+    }
+
+    /// Switch between approximate (default) and exact search.
+    #[wasm_bindgen(js_name = setApproximate)]
+    pub fn set_approximate(&mut self, approximate: bool) {
+        self.options.approximate = approximate;
+        self.engine.set_approximate(approximate);
+    }
+
+    /// Change how many cells approximate search probes without rebuilding.
+    #[wasm_bindgen(js_name = setNprobe)]
+    pub fn set_nprobe(&mut self, nprobe: usize) {
+        self.options.nprobe = Some(nprobe);
+        self.engine.set_nprobe(nprobe);
     }
 
     /// Number of stored vectors.
@@ -482,9 +557,19 @@ impl LunaVDB {
     ) -> Result<LunaVDB, JsValue> {
         set_panic_hook();
 
-        let options = decode_options(options)?;
+        let (options, explicit_distance) = decode_options_with_explicit_distance(options)?;
         let bytes = bytes_from_js(&bytes)?;
         let engine = engine::load_with_options(&bytes, options).map_err(to_js)?;
+
+        if let Some(expected) = explicit_distance
+            && engine.distance() != expected
+        {
+            return Err(to_js(EngineError::new(format!(
+                "distance mismatch: snapshot uses {}, requested {}",
+                engine.distance().as_str(),
+                expected.as_str()
+            ))));
+        }
 
         Ok(LunaVDB {
             options: engine.options(),

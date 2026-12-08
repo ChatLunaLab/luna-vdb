@@ -209,14 +209,17 @@ test('dimension mismatch throws and keeps the instance usable', () => {
   assert.equal(db.search(Array.from(vector(1)), 1).neighbors.length, 1)
 })
 
-test('removing an unknown id throws and keeps the instance usable', () => {
+test('removing an unknown id is idempotent and keeps the instance usable', () => {
   const db = new LunaVDB()
   db.add(makeResource(5))
 
-  assert.throws(() => db.remove(['does-not-exist']), /not found/)
-
+  db.remove(['does-not-exist'])
   assert.equal(db.size(), 5)
   assert.equal(db.search(Array.from(vector(1)), 1).neighbors.length, 1)
+
+  db.remove(['v0', 'does-not-exist', 'v0'])
+  assert.equal(db.size(), 4)
+  assert.ok(!db.has('v0'))
 })
 
 test('deserialize rejects corrupt payloads without poisoning the instance', () => {
@@ -435,8 +438,10 @@ test('batches are all-or-nothing', () => {
   assert.equal(db.size(), 3)
   assert.ok(!db.has('b0'), 'items before the bad one must not be kept')
 
-  assert.throws(() => db.remove(['v0', 'missing']), /not found/)
-  assert.ok(db.has('v0'), 'nothing is removed when one id is unknown')
+  // Idempotent remove drops present ids and ignores missing ids.
+  db.remove(['v0', 'missing'])
+  assert.ok(!db.has('v0'))
+  assert.equal(db.size(), 2)
 })
 
 test('k larger than the corpus, or negative, is clamped', () => {

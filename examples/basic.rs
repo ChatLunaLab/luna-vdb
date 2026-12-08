@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = Engine::build(&data, &ids, IndexOptions::default())?;
 
     db.add("bird".to_string(), &[0.2, 0.1, 0.9])?;
-    for hit in db.search(&[0.75, 0.65, 0.55], 2).neighbors {
+    for hit in db.search(&[0.75, 0.65, 0.55], 2)?.neighbors {
         println!("{}: {}", hit.id, hit.distance);
     }
 

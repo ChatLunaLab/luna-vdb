@@ -53,7 +53,7 @@
 //! data, so the speedup can be checked rather than taken on faith.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::codec::{self, PqSnapshot, Snapshot};
 use crate::engine::ids::IdMap;
@@ -430,10 +430,9 @@ impl Engine {
 
     /// Build an engine from a column of vectors and ids.
     ///
-    /// Every vector is validated first — non-empty, finite, unique id — so a
-    /// bad item fails the whole build instead of producing a partial index.
-    /// Vectors shorter than the longest one are zero-padded, which matches the
-    /// pre-1.0 behaviour.
+    /// Every vector is validated first — non-empty, uniform dimension, finite,
+    /// unique id — so a bad item fails the whole build instead of producing a
+    /// partial index.
     pub fn build(data: &[Embedding], ids: &[String], options: IndexOptions) -> EngineResult<Self> {
         if data.len() != ids.len() {
             return Err(EngineError::new(format!(
@@ -443,8 +442,20 @@ impl Engine {
             )));
         }
 
+        let mut dim: Option<usize> = None;
+        let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
         for (vector, id) in data.iter().zip(ids) {
             validate_vector(id, vector)?;
+            if !seen.insert(id.as_str()) {
+                return Err(EngineError::duplicate_id(id));
+            }
+            match dim {
+                None => dim = Some(vector.len()),
+                Some(expected) if expected != vector.len() => {
+                    return Err(EngineError::dimension_mismatch(expected, vector.len()));
+                }
+                Some(_) => {}
+            }
         }
 
         let mut engine = Engine::new(options);
@@ -452,7 +463,7 @@ impl Engine {
             return Ok(engine);
         }
 
-        let dim = data.iter().map(|vector| vector.len()).max().unwrap_or(0);
+        let dim = dim.unwrap_or(0);
         engine.dim = dim;
         engine.store = VectorStore::with_capacity(dim, data.len());
         engine.ids = IdMap::with_capacity(data.len());
@@ -807,20 +818,191 @@ impl Engine {
         Ok(())
     }
 
-    /// Remove ids, atomically: every id is checked before any is removed, so
-    /// an unknown id leaves the engine untouched. An id repeated within the
-    /// call is removed once. Rows are tombstoned; compaction happens when the
-    /// dead fraction crosses `options.compact_ratio`.
-    pub fn remove(&mut self, ids: &[String]) -> EngineResult<()> {
-        if let Some(missing) = ids.iter().find(|id| !self.ids.contains(id)) {
-            return Err(EngineError::missing_id(missing));
+    /// Insert or replace one vector.
+    ///
+    /// If `id` already exists, its previous row is tombstoned and replaced with
+    /// the new vector so IVF cell assignment and radii stay exact.
+    pub fn upsert(&mut self, id: String, vector: &[f32]) -> EngineResult<()> {
+        validate_vector(&id, vector)?;
+
+        if self.dim == 0 && self.store.rows() == 0 {
+            self.dim = vector.len();
+            self.store = VectorStore::new(self.dim);
+        } else if vector.len() != self.dim {
+            return Err(EngineError::dimension_mismatch(self.dim, vector.len()));
         }
 
-        let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
-        for id in ids {
-            if seen.insert(id.as_str()) {
-                self.ids.remove(id)?;
+        let replaced = self.ids.remove(&id).is_ok();
+        self.ids.insert(id)?;
+        let row = self.push_prepared(vector);
+
+        if self.ivf.is_empty() {
+            self.maybe_train();
+        } else {
+            self.insert_into_ivf(row);
+            self.maybe_retrain();
+        }
+
+        if replaced {
+            self.maybe_compact();
+        }
+
+        Ok(())
+    }
+
+    /// Insert or replace many vectors atomically (last-write-wins for duplicate
+    /// ids within the batch).
+    ///
+    /// Every item in the batch is validated before any state is mutated: an
+    /// empty vector, dimension mismatch, or non-finite value anywhere rejects
+    /// the entire batch with zero partial writes.
+    pub fn upsert_many(&mut self, items: &[(String, Embedding)]) -> EngineResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+
+        let mut dim = if self.dim == 0 && self.store.rows() == 0 {
+            None
+        } else {
+            Some(self.dim)
+        };
+        let mut last_index: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+
+        for (idx, (id, vector)) in items.iter().enumerate() {
+            validate_vector(id, vector)?;
+            match dim {
+                None => dim = Some(vector.len()),
+                Some(expected) if expected != vector.len() => {
+                    return Err(EngineError::dimension_mismatch(expected, vector.len()));
+                }
+                Some(_) => {}
             }
+            last_index.insert(id.as_str(), idx);
+        }
+
+        if let Some(expected_dim) = dim
+            && self.dim == 0
+            && self.store.rows() == 0
+        {
+            self.dim = expected_dim;
+            self.store = VectorStore::new(expected_dim);
+        }
+
+        let mut replaced_any = false;
+        for (idx, (id, vector)) in items.iter().enumerate() {
+            if last_index.get(id.as_str()).copied() != Some(idx) {
+                continue;
+            }
+            if self.ids.remove(id).is_ok() {
+                replaced_any = true;
+            }
+            self.ids.insert(id.clone())?;
+            let row = self.push_prepared(vector);
+            if !self.ivf.is_empty() {
+                self.insert_into_ivf(row);
+            }
+        }
+
+        if replaced_any {
+            self.maybe_compact();
+        }
+        if self.ivf.is_empty() {
+            self.maybe_train();
+        } else {
+            self.maybe_retrain();
+        }
+
+        Ok(())
+    }
+
+    /// Insert or replace a flat row-major batch atomically (last-write-wins for
+    /// duplicate ids within the batch).
+    ///
+    /// `data` must hold `ids.len() * dim` finite floats. Fails atomically with
+    /// zero partial writes on any validation error.
+    pub fn upsert_flat(&mut self, ids: &[String], data: &[f32], dim: usize) -> EngineResult<()> {
+        if ids.is_empty() && data.is_empty() {
+            return Ok(());
+        }
+        if dim == 0 {
+            return Err(EngineError::new("vector dimension must be greater than 0"));
+        }
+        let expected_len = ids
+            .len()
+            .checked_mul(dim)
+            .ok_or_else(|| EngineError::new("batch size overflow"))?;
+        if data.len() != expected_len {
+            return Err(EngineError::new(format!(
+                "flat embedding buffer length mismatch: expected {expected_len}, got {}",
+                data.len()
+            )));
+        }
+        if (self.dim > 0 || self.store.rows() > 0) && dim != self.dim {
+            return Err(EngineError::dimension_mismatch(self.dim, dim));
+        }
+        if let Some(position) = data.iter().position(|value| !value.is_finite()) {
+            let item = position / dim;
+            let offset = position % dim;
+            let id = ids.get(item).map(String::as_str).unwrap_or("");
+            return Err(EngineError::new(format!(
+                "vector for id {id:?} has a non-finite value (NaN or infinity) at index {offset}"
+            )));
+        }
+
+        let mut last_index: HashMap<&str, usize> = HashMap::with_capacity(ids.len());
+        for (idx, id) in ids.iter().enumerate() {
+            last_index.insert(id.as_str(), idx);
+        }
+
+        if self.dim == 0 && self.store.rows() == 0 {
+            self.dim = dim;
+            self.store = VectorStore::new(dim);
+        }
+
+        let mut replaced_any = false;
+        for (idx, id) in ids.iter().enumerate() {
+            if last_index.get(id.as_str()).copied() != Some(idx) {
+                continue;
+            }
+            let start = idx * dim;
+            let Some(vector) = data.get(start..start + dim) else {
+                return Err(EngineError::new("flat embedding buffer out of bounds"));
+            };
+            if self.ids.remove(id).is_ok() {
+                replaced_any = true;
+            }
+            self.ids.insert(id.clone())?;
+            let row = self.push_prepared(vector);
+            if !self.ivf.is_empty() {
+                self.insert_into_ivf(row);
+            }
+        }
+
+        if replaced_any {
+            self.maybe_compact();
+        }
+        if self.ivf.is_empty() {
+            self.maybe_train();
+        } else {
+            self.maybe_retrain();
+        }
+
+        Ok(())
+    }
+
+    /// Remove ids idempotently: missing ids and duplicate ids within the same
+    /// call are ignored cleanly. Rows are tombstoned; compaction happens when
+    /// the dead fraction crosses `options.compact_ratio`.
+    pub fn remove(&mut self, ids: &[String]) -> EngineResult<()> {
+        let mut removed_any = false;
+        for id in ids {
+            if self.ids.remove(id).is_ok() {
+                removed_any = true;
+            }
+        }
+
+        if !removed_any {
+            return Ok(());
         }
 
         if self.ids.is_empty() {
@@ -927,57 +1109,74 @@ impl Engine {
     /// Search for the `k` nearest neighbours of `query`.
     ///
     /// Approximate unless `options.approximate` is off; `SearchOutcome::exact`
-    /// says which came back. `k` is clamped to the number of stored vectors, so an absurd `k`
-    /// costs nothing extra. A query containing NaN or infinity has no
-    /// meaningful neighbours and returns none — the wasm binding reports it as
-    /// an error before getting here.
-    pub fn search(&self, query: &[f32], k: usize) -> SearchOutcome {
+    /// says which came back. `k` is clamped to the number of stored vectors, so
+    /// an absurd `k` costs nothing extra.
+    ///
+    /// Query validation is strict: an empty query, non-finite value, or
+    /// dimension mismatch against a non-empty index returns an [`EngineError`].
+    pub fn search(&self, query: &[f32], k: usize) -> EngineResult<SearchOutcome> {
+        self.validate_query(query)?;
+
         let k = k.min(self.len());
-        if k == 0 || self.dim == 0 || !is_finite(query) {
-            // Nothing to approximate: an empty answer is exact, and saying
-            // otherwise would make a caller waste a `search_exact` call
-            // verifying a trivially-correct result.
-            return SearchOutcome {
+        if k == 0 || self.dim == 0 {
+            return Ok(SearchOutcome {
                 exact: true,
                 ..SearchOutcome::default()
-            };
+            });
         }
 
         let prepared = self.prepare_query(query);
 
         if self.ivf.is_empty() {
-            return self.search_flat(&prepared, k);
+            return Ok(self.search_flat(&prepared, k));
         }
         // A probe of every cell would scan every row; the pruned search does
         // no more work than that and is exact.
         if self.options.approximate && self.effective_nprobe(k) < self.ivf.nlist() {
-            return self.search_approximate(&prepared, k);
+            return Ok(self.search_approximate(&prepared, k));
         }
-        self.search_pruned(&prepared, k)
+        Ok(self.search_pruned(&prepared, k))
     }
 
     /// Brute-force search, ignoring the IVF index. Exists so callers can
     /// measure recall against ground truth — and so the benchmark has a
     /// baseline that does not depend on index quality.
-    pub fn search_exact(&self, query: &[f32], k: usize) -> SearchOutcome {
+    ///
+    /// Query validation is strict: an empty query, non-finite value, or
+    /// dimension mismatch against a non-empty index returns an [`EngineError`].
+    pub fn search_exact(&self, query: &[f32], k: usize) -> EngineResult<SearchOutcome> {
+        self.validate_query(query)?;
+
         let k = k.min(self.len());
-        if k == 0 || self.dim == 0 || !is_finite(query) {
-            return SearchOutcome {
+        if k == 0 || self.dim == 0 {
+            return Ok(SearchOutcome {
                 exact: true,
                 ..SearchOutcome::default()
-            };
+            });
         }
 
         let prepared = self.prepare_query(query);
-        self.search_flat(&prepared, k)
+        Ok(self.search_flat(&prepared, k))
     }
 
-    /// Coerce a query to the index dimension and, for Cosine, to unit length.
-    ///
-    /// A too-short query is zero-padded and an over-long one truncated, which
-    /// matches the pre-1.0 `prepare_vector`.
+    fn validate_query(&self, query: &[f32]) -> EngineResult<()> {
+        if query.is_empty() {
+            return Err(EngineError::new("query vector is empty"));
+        }
+        if let Some(position) = query.iter().position(|value| !value.is_finite()) {
+            return Err(EngineError::new(format!(
+                "query has a non-finite value (NaN or infinity) at index {position}"
+            )));
+        }
+        if self.dim > 0 && query.len() != self.dim {
+            return Err(EngineError::dimension_mismatch(self.dim, query.len()));
+        }
+        Ok(())
+    }
+
+    /// Prepare a validated query vector — normalising to unit length for Cosine.
     fn prepare_query(&self, query: &[f32]) -> Vec<f32> {
-        let mut prepared = self.fit_dimension(query);
+        let mut prepared = query.to_vec();
         if self.distance == Distance::Cosine {
             simd::normalize_in_place(&mut prepared);
         }
@@ -1452,13 +1651,24 @@ impl Engine {
     #[inline]
     fn score_row(&self, row: usize, query: &[f32]) -> f32 {
         let vector = self.store.row(row);
-        let score = match self.distance {
-            Distance::Euclidean => simd::l2(vector, query),
-            Distance::DotProduct => -simd::dot(vector, query),
-            Distance::Cosine => 1.0 - simd::dot(vector, query),
-        };
-
-        if score.is_nan() { f32::INFINITY } else { score }
+        match self.distance {
+            Distance::Euclidean => {
+                let score = simd::l2(vector, query);
+                if score.is_nan() { f32::INFINITY } else { score }
+            }
+            Distance::DotProduct => {
+                let score = -simd::dot(vector, query);
+                if score.is_nan() { f32::INFINITY } else { score }
+            }
+            Distance::Cosine => {
+                let value = 1.0 - simd::dot(vector, query);
+                if value.is_nan() {
+                    1.0
+                } else {
+                    value.clamp(0.0, 2.0)
+                }
+            }
+        }
     }
 
     fn collect(&self, top: &[(f32, u32)]) -> Vec<Neighbor> {
@@ -1508,26 +1718,15 @@ impl Engine {
 
     // -- index construction ----------------------------------------------
 
-    /// Fit to the index dimension, normalise for Cosine, store, and return
-    /// the new row index. Does **not** touch the ids map — callers do that so
-    /// a failed insert leaves no partial state.
+    /// Prepare a validated vector (normalising to unit length for Cosine),
+    /// store it, and return the new row index. Does **not** touch the ids map —
+    /// callers do that so a failed insert leaves no partial state.
     fn push_prepared(&mut self, vector: &[f32]) -> usize {
-        let mut prepared = self.fit_dimension(vector);
+        let mut prepared = vector.to_vec();
         if self.distance == Distance::Cosine {
             simd::normalize_in_place(&mut prepared);
         }
         self.store.push(&prepared)
-    }
-
-    fn fit_dimension(&self, vector: &[f32]) -> Vec<f32> {
-        if vector.len() == self.dim {
-            return vector.to_vec();
-        }
-
-        let mut prepared = vec![0.0f32; self.dim];
-        let copy = vector.len().min(self.dim);
-        prepared[..copy].copy_from_slice(&vector[..copy]);
-        prepared
     }
 
     fn maybe_train(&mut self) {
@@ -2060,11 +2259,6 @@ fn validate_vector(id: &str, vector: &[f32]) -> EngineResult<()> {
     Ok(())
 }
 
-#[inline]
-fn is_finite(values: &[f32]) -> bool {
-    values.iter().all(|value| value.is_finite())
-}
-
 /// `true` when every row in `0..count` appears in exactly one list.
 fn lists_cover_rows_once(lists: &[Vec<u32>], count: usize) -> bool {
     let mut seen = vec![false; count];
@@ -2200,18 +2394,28 @@ pub fn index(data: &[Embedding], ids: &[String]) -> EngineResult<Engine> {
 }
 
 /// See [`Engine::search`].
-pub fn search(engine: &Engine, query: &[f32], k: usize) -> SearchOutcome {
+pub fn search(engine: &Engine, query: &[f32], k: usize) -> EngineResult<SearchOutcome> {
     engine.search(query, k)
 }
 
 /// See [`Engine::search_exact`].
-pub fn search_exact(engine: &Engine, query: &[f32], k: usize) -> SearchOutcome {
+pub fn search_exact(engine: &Engine, query: &[f32], k: usize) -> EngineResult<SearchOutcome> {
     engine.search_exact(query, k)
 }
 
 /// See [`Engine::add`].
 pub fn add(engine: &mut Engine, id: String, vector: &[f32]) -> EngineResult<()> {
     engine.add(id, vector)
+}
+
+/// See [`Engine::upsert`].
+pub fn upsert(engine: &mut Engine, id: String, vector: &[f32]) -> EngineResult<()> {
+    engine.upsert(id, vector)
+}
+
+/// See [`Engine::upsert_many`].
+pub fn upsert_many(engine: &mut Engine, items: &[(String, Embedding)]) -> EngineResult<()> {
+    engine.upsert_many(items)
 }
 
 /// See [`Engine::remove`].
@@ -2315,7 +2519,7 @@ mod tests {
         assert!(engine.is_indexed());
 
         // Query with an exact member: it must come back first, at distance 0.
-        let outcome = engine.search(&data[42], 5);
+        let outcome = engine.search(&data[42], 5).expect("search");
         assert_eq!(outcome.neighbors.len(), 5);
         assert_eq!(outcome.neighbors[0].id, "id-42");
         assert!(outcome.neighbors[0].distance < 1e-5);
@@ -2341,11 +2545,11 @@ mod tests {
         assert_eq!(engine.len(), 350);
 
         let query = &extra[7];
-        let outcome = engine.search(query, 3);
+        let outcome = engine.search(query, 3).expect("search");
         assert_eq!(outcome.neighbors[0].id, "extra-7");
 
         // And the freshly added vector is findable via a full exact scan too.
-        let exact = engine.search_exact(query, 3);
+        let exact = engine.search_exact(query, 3).expect("search_exact");
         assert_eq!(exact.neighbors[0].id, "extra-7");
     }
 
@@ -2410,7 +2614,7 @@ mod tests {
         // *specific* neighbour would be asserting a property of the test
         // fixture's random data rather than of compaction, so check the
         // invariant that actually matters: every hit is still live.
-        let outcome = engine.search(&pseudo(0x1000 + 99, 16), 5);
+        let outcome = engine.search(&pseudo(0x1000 + 99, 16), 5).expect("search");
         assert!(!outcome.neighbors.is_empty());
         for neighbor in &outcome.neighbors {
             assert!(
@@ -2422,10 +2626,16 @@ mod tests {
     }
 
     #[test]
-    fn remove_unknown_id_errors() {
+    fn remove_unknown_id_is_idempotent() {
         let mut engine =
             Engine::build(&corpus(10, 8), &ids_of(10), IndexOptions::default()).expect("build");
-        assert!(engine.remove(&["nope".to_string()]).is_err());
+        engine
+            .remove(&["nope".to_string(), "id-0".to_string(), "nope".to_string()])
+            .expect("idempotent remove");
+        assert_eq!(engine.len(), 9);
+        assert!(!engine.contains("id-0"));
+        engine.remove(&["nope".to_string()]).expect("missing only");
+        assert_eq!(engine.len(), 9);
     }
 
     #[test]
@@ -2436,7 +2646,10 @@ mod tests {
 
         assert!(engine.is_empty());
         assert_eq!(engine.dim(), 0);
-        assert_eq!(engine.search(&[0.0; 8], 5).neighbors.len(), 0);
+        assert_eq!(
+            engine.search(&[0.0; 8], 5).expect("search").neighbors.len(),
+            0
+        );
     }
 
     #[test]
@@ -2444,21 +2657,41 @@ mod tests {
         // No vectors at all.
         let engine = Engine::build(&[], &[], options()).expect("build");
         assert!(engine.is_empty());
-        assert_eq!(engine.search(&[1.0, 2.0], 3).neighbors.len(), 0);
+        assert_eq!(
+            engine
+                .search(&[1.0, 2.0], 3)
+                .expect("search")
+                .neighbors
+                .len(),
+            0
+        );
 
         // Zero-dimensional vectors are rejected, not stored: an empty vector
         // used to fix the dimension at 0 and detach later ids from their rows.
         assert!(Engine::build(&[vec![]], &["empty".to_string()], options()).is_err());
+
+        // Mismatched dimensions within a build batch are rejected.
+        assert!(
+            Engine::build(
+                &[vec![1.0, 2.0], vec![1.0, 2.0, 3.0]],
+                &["a".to_string(), "b".to_string()],
+                options()
+            )
+            .is_err()
+        );
 
         // Mismatched lengths.
         assert!(Engine::build(&corpus(3, 4), &ids_of(2), options()).is_err());
 
         // k = 0.
         let engine = Engine::build(&corpus(10, 4), &ids_of(10), options()).expect("build");
-        assert_eq!(engine.search(&[0.0; 4], 0).neighbors.len(), 0);
+        assert_eq!(
+            engine.search(&[0.0; 4], 0).expect("search").neighbors.len(),
+            0
+        );
 
         // Digging deeper than the corpus holds.
-        let outcome = engine.search(&[0.0; 4], 100);
+        let outcome = engine.search(&[0.0; 4], 100).expect("search");
         assert_eq!(outcome.neighbors.len(), 10);
     }
 
@@ -2483,7 +2716,7 @@ mod tests {
             vec![f32::MAX; 8],
             vec![f32::MIN; 8],
         ] {
-            let outcome = engine.search(&query, 5);
+            let outcome = engine.search(&query, 5).expect("search");
             assert!(!outcome.neighbors.is_empty());
             for neighbor in &outcome.neighbors {
                 assert!(
@@ -2514,14 +2747,19 @@ mod tests {
         .expect("build");
 
         // Scaled and unscaled parallel vectors are the same direction.
-        let outcome = engine.search(&[100.0, 0.0, 0.0, 0.0], 1);
+        let outcome = engine.search(&[100.0, 0.0, 0.0, 0.0], 1).expect("search");
         assert_eq!(outcome.neighbors[0].id, "x");
         assert!(outcome.neighbors[0].distance.abs() < 1e-5);
 
-        // A zero query has no direction: it must return *something*, not NaN.
-        let outcome = engine.search(&[0.0; 4], 2);
+        // A zero query has no direction: distance is 1.0, strictly in [0, 2].
+        let outcome = engine.search(&[0.0; 4], 2).expect("search");
         assert_eq!(outcome.neighbors.len(), 2);
-        assert!(outcome.neighbors.iter().all(|n| !n.distance.is_nan()));
+        assert!(
+            outcome
+                .neighbors
+                .iter()
+                .all(|n| (n.distance - 1.0).abs() < 1e-6)
+        );
     }
 
     #[test]
@@ -2538,7 +2776,7 @@ mod tests {
         )
         .expect("build");
 
-        let outcome = engine.search(&[1.0, 0.0], 3);
+        let outcome = engine.search(&[1.0, 0.0], 3).expect("search");
         assert_eq!(outcome.neighbors[0].id, "big");
         // The reported distance is the true dot product, not the negated score.
         assert!((outcome.neighbors[0].distance - 5.0).abs() < 1e-5);
@@ -2561,8 +2799,8 @@ mod tests {
 
             // Every query must produce byte-identical results.
             for query_index in [0usize, 7, 400, 799] {
-                let original = engine.search(&data[query_index], 10);
-                let loaded = restored.search(&data[query_index], 10);
+                let original = engine.search(&data[query_index], 10).expect("search");
+                let loaded = restored.search(&data[query_index], 10).expect("search");
                 assert_eq!(original.neighbors, loaded.neighbors, "query {query_index}");
             }
         }
@@ -2587,8 +2825,8 @@ mod tests {
 
         assert_eq!(restored.len(), engine.len());
         for query_index in [0usize, 100, 550] {
-            let original = engine.search(&data[query_index], 5);
-            let loaded = restored.search(&data[query_index], 5);
+            let original = engine.search(&data[query_index], 5).expect("search");
+            let loaded = restored.search(&data[query_index], 5).expect("search");
             assert_eq!(original.neighbors, loaded.neighbors);
         }
     }
@@ -2630,8 +2868,10 @@ mod tests {
         let queries = 50usize;
 
         for query_index in (0..4000).step_by(4000 / queries) {
-            let truth = engine.search_exact(&data[query_index], 10);
-            let approx = engine.search(&data[query_index], 10);
+            let truth = engine
+                .search_exact(&data[query_index], 10)
+                .expect("search_exact");
+            let approx = engine.search(&data[query_index], 10).expect("search");
 
             let truth_ids: std::collections::HashSet<&str> =
                 truth.neighbors.iter().map(|n| n.id.as_str()).collect();
@@ -2671,8 +2911,10 @@ mod tests {
         let queries = 50usize;
 
         for query_index in (0..6000).step_by(6000 / queries) {
-            let truth = engine.search_exact(&data[query_index], 10);
-            let approx = engine.search(&data[query_index], 10);
+            let truth = engine
+                .search_exact(&data[query_index], 10)
+                .expect("search_exact");
+            let approx = engine.search(&data[query_index], 10).expect("search");
 
             let truth_ids: std::collections::HashSet<&str> =
                 truth.neighbors.iter().map(|n| n.id.as_str()).collect();
@@ -2696,7 +2938,14 @@ mod tests {
         assert!(engine.is_empty());
         assert!(!engine.is_indexed());
         assert_eq!(engine.dim(), 0);
-        assert_eq!(engine.search(&[0.0; 16], 5).neighbors.len(), 0);
+        assert_eq!(
+            engine
+                .search(&[0.0; 16], 5)
+                .expect("search")
+                .neighbors
+                .len(),
+            0
+        );
 
         // Still usable after clearing.
         engine
@@ -2706,14 +2955,15 @@ mod tests {
     }
 
     #[test]
-    fn query_dimension_is_coerced_not_rejected() {
-        // Matches the old `prepare_vector` behaviour so existing callers that
-        // send a slightly-wrong dimension keep working.
+    fn query_dimension_mismatch_and_empty_are_rejected() {
         let engine = Engine::build(&corpus(50, 8), &ids_of(50), options()).expect("build");
 
-        assert_eq!(engine.search(&[1.0; 4], 3).neighbors.len(), 3);
-        assert_eq!(engine.search(&[1.0; 64], 3).neighbors.len(), 3);
-        assert_eq!(engine.search(&[], 3).neighbors.len(), 3);
+        assert!(engine.search(&[1.0; 4], 3).is_err());
+        assert!(engine.search(&[1.0; 64], 3).is_err());
+        assert!(engine.search(&[], 3).is_err());
+        assert!(engine.search_exact(&[1.0; 4], 3).is_err());
+        assert!(engine.search_exact(&[1.0; 64], 3).is_err());
+        assert!(engine.search_exact(&[], 3).is_err());
     }
 
     #[test]
@@ -2732,7 +2982,7 @@ mod tests {
         assert!(!engine.is_indexed());
 
         // With no index every result is exact.
-        let outcome = engine.search(&data[3], 5);
+        let outcome = engine.search(&data[3], 5).expect("search");
         assert!(outcome.exact);
         assert_eq!(outcome.neighbors[0].id, "id-3");
     }
@@ -2792,8 +3042,8 @@ mod tests {
     /// with and without cluster structure.
     fn assert_matches_exact(engine: &Engine, queries: &[Embedding], k: usize, label: &str) {
         for (q, query) in queries.iter().enumerate() {
-            let fast = engine.search(query, k);
-            let slow = engine.search_exact(query, k);
+            let fast = engine.search(query, k).expect("search");
+            let slow = engine.search_exact(query, k).expect("search_exact");
             assert!(fast.exact, "{label}: exact mode must report exact");
             assert_eq!(fast.neighbors.len(), slow.neighbors.len(), "{label} q{q}");
             for (a, b) in fast.neighbors.iter().zip(&slow.neighbors) {
@@ -2863,8 +3113,8 @@ mod tests {
         assert_matches_exact(&restored, &queries, 7, "restored");
         for query in &queries {
             assert_eq!(
-                engine.search(query, 7).neighbors,
-                restored.search(query, 7).neighbors
+                engine.search(query, 7).expect("search").neighbors,
+                restored.search(query, 7).expect("search").neighbors
             );
         }
     }
@@ -2874,7 +3124,7 @@ mod tests {
         let data = clustered(8000, 32, 64, 0.05, 0x99);
         let engine = Engine::build(&data, &ids_of(8000), exact_options()).expect("build");
 
-        let outcome = engine.search(&data[123], 10);
+        let outcome = engine.search(&data[123], 10).expect("search");
         assert!(outcome.exact);
         assert!(
             outcome.candidates_scored < 8000 / 4,
@@ -2898,7 +3148,7 @@ mod tests {
         let data = corpus(1000, 8);
         for i in [0usize, 17, 999] {
             assert_eq!(
-                engine.search(&data[i], 1).neighbors[0].id,
+                engine.search(&data[i], 1).expect("search").neighbors[0].id,
                 format!("id-{i}")
             );
         }
@@ -2918,38 +3168,34 @@ mod tests {
         assert_eq!(engine.dim(), 0);
 
         engine.add("b".into(), &[1.0, 2.0]).expect("add");
-        assert_eq!(engine.search(&[1.0, 2.0], 1).neighbors[0].id, "b");
+        assert_eq!(
+            engine.search(&[1.0, 2.0], 1).expect("search").neighbors[0].id,
+            "b"
+        );
         let restored = load(&engine.serialize(true).expect("serialize")).expect("load");
         assert_eq!(restored.len(), 1);
 
-        // A non-finite query has no neighbours rather than garbage ones.
-        assert!(engine.search(&[f32::NAN, 0.0], 1).neighbors.is_empty());
-        assert!(
-            engine
-                .search_exact(&[0.0, f32::INFINITY], 1)
-                .neighbors
-                .is_empty()
-        );
+        // A non-finite query returns an error rather than garbage neighbours.
+        assert!(engine.search(&[f32::NAN, 0.0], 1).is_err());
+        assert!(engine.search_exact(&[0.0, f32::INFINITY], 1).is_err());
     }
 
     #[test]
-    fn remove_and_add_many_are_atomic() {
+    fn remove_is_idempotent_and_add_many_is_atomic() {
         let mut engine = Engine::build(&corpus(10, 4), &ids_of(10), options()).expect("build");
 
-        // One unknown id: nothing is removed.
-        assert!(
-            engine
-                .remove(&["id-1".to_string(), "missing".to_string()])
-                .is_err()
-        );
-        assert_eq!(engine.len(), 10);
-        assert!(engine.contains("id-1"));
+        // Missing ids are ignored while present ids are removed.
+        engine
+            .remove(&["id-1".to_string(), "missing".to_string()])
+            .expect("idempotent remove");
+        assert_eq!(engine.len(), 9);
+        assert!(!engine.contains("id-1"));
 
         // Repeating an id inside one call removes it once, without an error.
         engine
             .remove(&["id-2".to_string(), "id-2".to_string()])
             .expect("remove");
-        assert_eq!(engine.len(), 9);
+        assert_eq!(engine.len(), 8);
 
         // A bad item anywhere in a batch: nothing is added.
         let batch = vec![
@@ -2964,7 +3210,118 @@ mod tests {
         ];
         assert!(engine.add_many(&batch).is_err());
         assert!(!engine.contains("dup"));
-        assert_eq!(engine.len(), 9);
+        assert_eq!(engine.len(), 8);
+    }
+
+    #[test]
+    fn upsert_replaces_and_validates_atomically() {
+        let mut engine = Engine::new(IndexOptions {
+            distance: Distance::Cosine,
+            ..Default::default()
+        });
+
+        engine
+            .upsert_many(&[
+                ("a".to_string(), vec![1.0, 0.0, 0.0]),
+                ("b".to_string(), vec![0.0, 1.0, 0.0]),
+                ("a".to_string(), vec![0.0, 0.0, 2.0]),
+            ])
+            .expect("upsert_many");
+        assert_eq!(engine.len(), 2);
+        let hit = engine.search(&[0.0, 0.0, 5.0], 1).expect("search");
+        assert_eq!(hit.neighbors[0].id, "a");
+        assert!(hit.neighbors[0].distance < 1e-5);
+
+        // Replacing via single upsert updates vector cleanly.
+        engine
+            .upsert("b".to_string(), &[3.0, 0.0, 0.0])
+            .expect("upsert replace");
+        assert_eq!(engine.len(), 2);
+        let hit = engine.search(&[1.0, 0.0, 0.0], 1).expect("search");
+        assert_eq!(hit.neighbors[0].id, "b");
+        assert!(hit.neighbors[0].distance < 1e-5);
+
+        // Atomic batch rejection on bad dim or NaN leaves state untouched.
+        assert!(
+            engine
+                .upsert_many(&[
+                    ("c".to_string(), vec![1.0, 1.0, 0.0]),
+                    ("bad".to_string(), vec![1.0, 2.0]),
+                ])
+                .is_err()
+        );
+        assert!(!engine.contains("c"));
+        assert!(
+            engine
+                .upsert_many(&[
+                    ("c".to_string(), vec![1.0, 1.0, 0.0]),
+                    ("bad".to_string(), vec![f32::NAN, 0.0, 0.0]),
+                ])
+                .is_err()
+        );
+        assert!(!engine.contains("c"));
+        assert_eq!(engine.len(), 2);
+
+        // Flat upsert replaces and validates atomically too.
+        engine
+            .upsert_flat(
+                &["a".to_string(), "c".to_string()],
+                &[0.0, 4.0, 0.0, 0.0, 0.0, 1.0],
+                3,
+            )
+            .expect("upsert_flat");
+        assert_eq!(engine.len(), 3);
+        assert_eq!(
+            engine
+                .search(&[0.0, 1.0, 0.0], 1)
+                .expect("search")
+                .neighbors[0]
+                .id,
+            "a"
+        );
+        assert!(
+            engine
+                .upsert_flat(&["d".to_string()], &[f32::INFINITY, 0.0, 0.0], 3)
+                .is_err()
+        );
+        assert!(!engine.contains("d"));
+    }
+
+    #[test]
+    fn cosine_distance_contract() {
+        let mut engine = Engine::new(IndexOptions {
+            distance: Distance::Cosine,
+            ..Default::default()
+        });
+        engine
+            .upsert_many(&[
+                ("same".to_string(), vec![3.0, 4.0]),
+                ("orth".to_string(), vec![-4.0, 3.0]),
+                ("opp".to_string(), vec![-6.0, -8.0]),
+                ("zero".to_string(), vec![0.0, 0.0]),
+            ])
+            .expect("upsert");
+
+        // Unnormalized query in same direction as "same" ([0.6, 0.8])
+        let res = engine.search(&[30.0, 40.0], 4).expect("search");
+        assert_eq!(res.neighbors[0].id, "same");
+        assert!((res.neighbors[0].distance - 0.0).abs() < 1e-5);
+        assert!(res.neighbors[0].distance >= 0.0);
+
+        let by_id: HashMap<&str, f32> = res
+            .neighbors
+            .iter()
+            .map(|n| (n.id.as_str(), n.distance))
+            .collect();
+        assert!((by_id["orth"] - 1.0).abs() < 1e-5);
+        assert!((by_id["zero"] - 1.0).abs() < 1e-5);
+        assert!((by_id["opp"] - 2.0).abs() < 1e-5);
+        for &d in by_id.values() {
+            assert!(
+                (0.0..=2.0).contains(&d),
+                "cosine distance {d} out of [0, 2]"
+            );
+        }
     }
 
     #[test]
@@ -2980,8 +3337,18 @@ mod tests {
             )
             .expect("build");
             for k in [301usize, usize::MAX >> 2, usize::MAX] {
-                assert_eq!(engine.search(&[0.0; 8], k).neighbors.len(), 300);
-                assert_eq!(engine.search_exact(&[0.0; 8], k).neighbors.len(), 300);
+                assert_eq!(
+                    engine.search(&[0.0; 8], k).expect("search").neighbors.len(),
+                    300
+                );
+                assert_eq!(
+                    engine
+                        .search_exact(&[0.0; 8], k)
+                        .expect("search_exact")
+                        .neighbors
+                        .len(),
+                    300
+                );
             }
         }
     }
@@ -3003,8 +3370,14 @@ mod tests {
 
         assert_eq!(engine.len(), 2);
         assert_eq!(engine.dead_rows(), 0, "the duplicate is swept on load");
-        assert_eq!(engine.search(&[9.0, 9.0], 1).neighbors[0].id, "b");
-        assert_eq!(engine.search(&[0.0, 0.0], 1).neighbors[0].id, "a");
+        assert_eq!(
+            engine.search(&[9.0, 9.0], 1).expect("search").neighbors[0].id,
+            "b"
+        );
+        assert_eq!(
+            engine.search(&[0.0, 0.0], 1).expect("search").neighbors[0].id,
+            "a"
+        );
     }
 
     #[test]
@@ -3056,7 +3429,10 @@ mod tests {
             .trim_start_matches("id-")
             .parse::<usize>()
             .expect("index");
-        assert_eq!(engine.search(&data[row], 1).neighbors[0].id, id);
+        assert_eq!(
+            engine.search(&data[row], 1).expect("search").neighbors[0].id,
+            id
+        );
     }
 
     #[test]
@@ -3101,7 +3477,9 @@ mod tests {
         )
         .expect("build");
 
-        let outcome = engine.search(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1);
+        let outcome = engine
+            .search(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1)
+            .expect("search");
         assert_eq!(outcome.neighbors[0].id, "giant");
     }
 
@@ -3124,6 +3502,7 @@ mod tests {
         for query in queries {
             let truth: HashSet<String> = engine
                 .search_exact(query, k)
+                .expect("search_exact")
                 .neighbors
                 .into_iter()
                 .map(|n| n.id)
@@ -3131,6 +3510,7 @@ mod tests {
             total += truth.len();
             hits += engine
                 .search(query, k)
+                .expect("search")
                 .neighbors
                 .iter()
                 .filter(|n| truth.contains(&n.id))
@@ -3188,7 +3568,7 @@ mod tests {
                         engine.nprobe(),
                         engine.nlist()
                     );
-                    let outcome = engine.search(&queries[0], 10);
+                    let outcome = engine.search(&queries[0], 10).expect("search");
                     assert!(!outcome.exact);
                     assert!(outcome.candidates_scored < n / 2);
                 }
@@ -3204,9 +3584,15 @@ mod tests {
         let engine = Engine::build(&data, &ids_of(4_000), options()).expect("build");
         assert_eq!(engine.nprobe(), engine.nlist());
         let query = pseudo(0xFEED, 256);
-        let outcome = engine.search(&query, 10);
+        let outcome = engine.search(&query, 10).expect("search");
         assert!(outcome.exact);
-        assert_eq!(outcome.neighbors, engine.search_exact(&query, 10).neighbors);
+        assert_eq!(
+            outcome.neighbors,
+            engine
+                .search_exact(&query, 10)
+                .expect("search_exact")
+                .neighbors
+        );
     }
 
     #[test]
@@ -3261,8 +3647,8 @@ mod tests {
         let restored = load(&engine.serialize(true).expect("serialize")).expect("load");
         assert_eq!(restored.nprobe(), engine.nprobe());
         assert_eq!(
-            restored.search(&data[5], 10).neighbors,
-            engine.search(&data[5], 10).neighbors
+            restored.search(&data[5], 10).expect("search").neighbors,
+            engine.search(&data[5], 10).expect("search").neighbors
         );
     }
 

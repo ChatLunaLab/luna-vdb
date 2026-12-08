@@ -149,6 +149,7 @@ fn main() {
                 .map(|query| {
                     engine
                         .search_exact(query, K)
+                        .expect("exact search")
                         .neighbors
                         .into_iter()
                         .map(|neighbor| neighbor.id)
@@ -160,6 +161,7 @@ fn main() {
                 |query, k| {
                     engine
                         .search_exact(&queries[query], k)
+                        .expect("exact search")
                         .neighbors
                         .into_iter()
                         .map(|neighbor| neighbor.id)
@@ -172,6 +174,7 @@ fn main() {
                 |query, k| {
                     engine
                         .search(&queries[query], k)
+                        .expect("search")
                         .neighbors
                         .into_iter()
                         .map(|neighbor| neighbor.id)
@@ -186,6 +189,7 @@ fn main() {
                 |query, k| {
                     exact_engine
                         .search(&queries[query], k)
+                        .expect("exact search")
                         .neighbors
                         .into_iter()
                         .map(|neighbor| neighbor.id)
@@ -224,7 +228,7 @@ fn main() {
                 speedup(&exact),
             );
 
-            let outcome = engine.search(&queries[0], K);
+            let outcome = engine.search(&queries[0], K).expect("search");
             println!(
                 "    default scanned {} of {} rows ({:.1}%) in {} cells",
                 outcome.candidates_scored,
