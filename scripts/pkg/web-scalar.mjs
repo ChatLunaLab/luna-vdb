@@ -5,7 +5,7 @@ import rawInit, {
   version,
   isSnapshot,
   snapshotVersion,
-} from '../pkg/web-scalar/luna_vdb.js'
+} from './web-scalar/luna_vdb.js'
 
 let initialized = null
 let inFlight = null

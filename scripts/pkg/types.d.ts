@@ -8,7 +8,7 @@ import {
   type Resource,
   type SearchResult,
   type Stats,
-} from '../pkg/nodejs/luna_vdb.js'
+} from './nodejs/luna_vdb.js'
 
 export type {
   EmbeddedResource,

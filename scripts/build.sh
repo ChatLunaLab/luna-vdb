@@ -142,6 +142,9 @@ done
 printf '{"type":"module"}\n' > pkg/web-scalar/package.json
 printf '{"type":"commonjs"}\n' > pkg/nodejs-scalar/package.json
 
+echo "==> copying JS/TS wrappers into pkg/"
+cp scripts/pkg/* pkg/
+
 rm -f pkg/luna_vdb_simd.wasm pkg/luna_vdb_scalar.wasm
 
 

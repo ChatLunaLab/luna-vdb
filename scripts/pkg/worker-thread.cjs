@@ -8,8 +8,8 @@ if (!parentPort) {
 }
 
 const bindingPath = workerData && workerData.scalar
-  ? path.join(__dirname, '..', 'pkg', 'nodejs-scalar', 'luna_vdb.js')
-  : path.join(__dirname, '..', 'pkg', 'nodejs', 'luna_vdb.js')
+  ? path.join(__dirname, 'nodejs-scalar', 'luna_vdb.js')
+  : path.join(__dirname, 'nodejs', 'luna_vdb.js')
 
 const binding = require(bindingPath)
 const { LunaVDB } = binding

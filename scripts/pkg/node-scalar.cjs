@@ -1,6 +1,6 @@
 'use strict'
 
-const binding = require('../pkg/nodejs-scalar/luna_vdb.js')
+const binding = require('./nodejs-scalar/luna_vdb.js')
 const { LunaWorker, createLunaWorker } = require('./worker.cjs')
 const { LunaStore, createLunaStore } = require('./store.cjs')
 

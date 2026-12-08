@@ -26,8 +26,8 @@ function reconstructError(err) {
 
 function getBinding(scalar) {
   return scalar
-    ? require(path.join(__dirname, '..', 'pkg', 'nodejs-scalar', 'luna_vdb.js'))
-    : require(path.join(__dirname, '..', 'pkg', 'nodejs', 'luna_vdb.js'))
+    ? require(path.join(__dirname, 'nodejs-scalar', 'luna_vdb.js'))
+    : require(path.join(__dirname, 'nodejs', 'luna_vdb.js'))
 }
 
 function toFloat32Query(query) {
