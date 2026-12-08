@@ -1,6 +1,6 @@
 {
   "name": "@chatluna/luna-vdb",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lightweight local vector database for Node.js and the browser, compiled to WebAssembly",
   "keywords": [
     "rust",
@@ -17,51 +17,121 @@
     "chatluna"
   ],
   "license": "MIT",
-  "main": "./pkg/nodejs/luna_vdb.js",
-  "types": "./pkg/nodejs/luna_vdb.d.ts",
+  "main": "./pkg/node.cjs",
+  "types": "./pkg/node.d.cts",
   "exports": {
     ".": {
       "node": {
-        "types": "./pkg/nodejs/luna_vdb.d.ts",
-        "default": "./pkg/nodejs/luna_vdb.js"
+        "import": {
+          "types": "./pkg/node.d.mts",
+          "default": "./pkg/node.mjs"
+        },
+        "require": {
+          "types": "./pkg/node.d.cts",
+          "default": "./pkg/node.cjs"
+        },
+        "default": {
+          "types": "./pkg/node.d.cts",
+          "default": "./pkg/node.cjs"
+        }
       },
       "browser": {
-        "types": "./pkg/web/luna_vdb.d.ts",
-        "default": "./pkg/web/luna_vdb.js"
+        "types": "./pkg/web.d.mts",
+        "default": "./pkg/web.mjs"
       },
       "import": {
-        "types": "./pkg/web/luna_vdb.d.ts",
-        "default": "./pkg/web/luna_vdb.js"
+        "types": "./pkg/node.d.mts",
+        "default": "./pkg/node.mjs"
       },
       "require": {
-        "types": "./pkg/nodejs/luna_vdb.d.ts",
-        "default": "./pkg/nodejs/luna_vdb.js"
+        "types": "./pkg/node.d.cts",
+        "default": "./pkg/node.cjs"
+      },
+      "default": {
+        "types": "./pkg/node.d.cts",
+        "default": "./pkg/node.cjs"
       }
     },
     "./web": {
-      "types": "./pkg/web/luna_vdb.d.ts",
-      "default": "./pkg/web/luna_vdb.js"
+      "types": "./pkg/web.d.mts",
+      "default": "./pkg/web.mjs"
+    },
+    "./web-scalar": {
+      "types": "./pkg/web-scalar.d.mts",
+      "default": "./pkg/web-scalar.mjs"
     },
     "./node": {
-      "types": "./pkg/nodejs/luna_vdb.d.ts",
-      "default": "./pkg/nodejs/luna_vdb.js"
+      "import": {
+        "types": "./pkg/node.d.mts",
+        "default": "./pkg/node.mjs"
+      },
+      "require": {
+        "types": "./pkg/node.d.cts",
+        "default": "./pkg/node.cjs"
+      },
+      "default": {
+        "types": "./pkg/node.d.cts",
+        "default": "./pkg/node.cjs"
+      }
+    },
+    "./worker": {
+      "import": {
+        "types": "./pkg/worker.d.mts",
+        "default": "./pkg/worker.mjs"
+      },
+      "require": {
+        "types": "./pkg/worker.d.cts",
+        "default": "./pkg/worker.cjs"
+      },
+      "default": {
+        "types": "./pkg/worker.d.cts",
+        "default": "./pkg/worker.cjs"
+      }
+    },
+    "./store": {
+      "import": {
+        "types": "./pkg/store.d.mts",
+        "default": "./pkg/store.mjs"
+      },
+      "require": {
+        "types": "./pkg/store.d.cts",
+        "default": "./pkg/store.cjs"
+      },
+      "default": {
+        "types": "./pkg/store.d.cts",
+        "default": "./pkg/store.cjs"
+      }
     },
     "./scalar": {
       "node": {
-        "types": "./pkg/nodejs-scalar/luna_vdb.d.ts",
-        "default": "./pkg/nodejs-scalar/luna_vdb.js"
+        "import": {
+          "types": "./pkg/node-scalar.d.mts",
+          "default": "./pkg/node-scalar.mjs"
+        },
+        "require": {
+          "types": "./pkg/node-scalar.d.cts",
+          "default": "./pkg/node-scalar.cjs"
+        },
+        "default": {
+          "types": "./pkg/node-scalar.d.cts",
+          "default": "./pkg/node-scalar.cjs"
+        }
       },
       "browser": {
-        "types": "./pkg/web-scalar/luna_vdb.d.ts",
-        "default": "./pkg/web-scalar/luna_vdb.js"
+        "types": "./pkg/web-scalar.d.mts",
+        "default": "./pkg/web-scalar.mjs"
       },
       "import": {
-        "types": "./pkg/web-scalar/luna_vdb.d.ts",
-        "default": "./pkg/web-scalar/luna_vdb.js"
+        "types": "./pkg/node-scalar.d.mts",
+        "default": "./pkg/node-scalar.mjs"
       },
       "require": {
-        "types": "./pkg/nodejs-scalar/luna_vdb.d.ts",
-        "default": "./pkg/nodejs-scalar/luna_vdb.js"
+        "types": "./pkg/node-scalar.d.cts",
+        "default": "./pkg/node-scalar.cjs"
+      },
+      "default": {
+        "types": "./pkg/node-scalar.d.cts",
+        "default": "./pkg/node-scalar.cjs"
       }
     },
     "./pkg/*": "./pkg/*",
@@ -71,9 +141,10 @@
     "build": "./scripts/build.sh",
     "test": "run-s test:native test:js",
     "test:native": "cargo test --all-features",
-    "test:js": "run-s test:js:node test:js:browser",
+    "test:js": "run-s test:js:node test:js:browser test:js:runtime",
     "test:js:node": "node tests/js/smoke.mjs",
     "test:js:browser": "node tests/js/smoke-browser.mjs",
+    "test:js:runtime": "node tests/js/runtime.mjs",
     "test:wasm": "run-s test:wasm:node test:wasm:chrome",
     "test:wasm:node": "wasm-pack test --node",
     "test:wasm:chrome": "wasm-pack test --headless --chrome",
@@ -101,7 +172,7 @@
   "author": "dingyi222666 <dingyi222666@foxmail.com>",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ChatLunaLab/luna-vdb.git"
+    "url": "git+https://github.com/ChatLunaLab/luna-vdb.git"
   },
   "packageManager": "yarn@4.5.0+sha512.837566d24eec14ec0f5f1411adb544e892b3454255e61fdef8fd05f3429480102806bac7446bc9daff3896b01ae4b62d00096c7e989f1596f2af10b927532f39",
   "sideEffects": false,

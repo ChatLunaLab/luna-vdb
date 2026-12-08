@@ -115,6 +115,9 @@ for out in web nodejs; do
   optimise "pkg/$out/luna_vdb_bg.wasm" --enable-simd
 done
 
+printf '{"type":"module"}\n' > pkg/web/package.json
+printf '{"type":"commonjs"}\n' > pkg/nodejs/package.json
+
 # ---------------------------------------------------------------------------
 # Scalar build
 #
@@ -135,6 +138,12 @@ for out in web-scalar nodejs-scalar; do
   wasm-bindgen "$ARTIFACT" --out-dir "pkg/$out" --target "$base"
   optimise "pkg/$out/luna_vdb_bg.wasm"
 done
+
+printf '{"type":"module"}\n' > pkg/web-scalar/package.json
+printf '{"type":"commonjs"}\n' > pkg/nodejs-scalar/package.json
+
+echo "==> copying JS/TS wrappers into pkg/"
+cp scripts/pkg/* pkg/
 
 rm -f pkg/luna_vdb_simd.wasm pkg/luna_vdb_scalar.wasm
 

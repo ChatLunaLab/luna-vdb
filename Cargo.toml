@@ -1,6 +1,6 @@
 [package]
 name = "luna-vdb"
-version = "1.0.0"
+version = "1.1.0"
 authors = ["dingyi <dingyi222666@foxmail.com>"]
 edition = "2024"
 description = "Lightweight local vector database: IVF search with SIMD kernels, for native Rust and WebAssembly (Node.js and the browser)"
@@ -36,7 +36,7 @@ default = ["console_error_panic_hook"]
 console_error_panic_hook = ["dep:console_error_panic_hook"]
 
 [dependencies]
-wasm-bindgen = "0.2.104"
+wasm-bindgen = "0.2.130"
 serde = { version = "1.0.217", features = ["derive"] }
 serde-wasm-bindgen = "0.6.5"
 tsify = { version = "0.4.5", features = ["js"] }

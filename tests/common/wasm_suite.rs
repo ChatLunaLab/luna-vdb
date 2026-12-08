@@ -540,22 +540,49 @@ pub fn test_add_batch_is_all_or_nothing() {
 }
 
 #[wasm_bindgen_test]
-pub fn test_remove_unknown_id_throws() {
+pub fn test_remove_unknown_id_is_idempotent() {
     let mut engine = new_db();
     engine
         .add(resource(generate_test_data(10, 8, 11)))
         .expect("add");
 
-    assert!(
-        engine
-            .remove(ids(vec!["vec-1".to_string(), "not-here".to_string()]))
-            .is_err(),
-        "unknown id must be reported"
-    );
+    engine
+        .remove(ids(vec!["vec-1".to_string(), "not-here".to_string()]))
+        .expect("idempotent remove");
 
-    // All-or-nothing: `vec-1` was not removed either.
-    assert_eq!(engine.size(), 10);
-    assert!(engine.has("vec-1"));
+    assert_eq!(engine.size(), 9);
+    assert!(!engine.has("vec-1"));
+}
+
+#[wasm_bindgen_test]
+pub fn test_upsert_and_strict_query_dimension() {
+    let mut engine = LunaVDB::new(options(LunaOptions {
+        distance: Some("cosine".to_string()),
+        ..Default::default()
+    }))
+    .expect("construct");
+
+    engine
+        .upsert(resource(vec![
+            EmbeddedResource {
+                id: "a".to_string(),
+                embeddings: vec![1.0, 0.0],
+            },
+            EmbeddedResource {
+                id: "a".to_string(),
+                embeddings: vec![0.0, 2.0],
+            },
+        ]))
+        .expect("upsert");
+    assert_eq!(engine.size(), 1);
+    let hit = engine.search(vec![0.0, 5.0], 1).expect("search");
+    assert_eq!(hit.neighbors[0].id, "a");
+    assert!(hit.neighbors[0].distance < 1e-5);
+
+    // Query dimension mismatch throws.
+    assert!(engine.search(vec![1.0, 0.0, 0.0], 1).is_err());
+    assert!(engine.search_exact(vec![1.0], 1).is_err());
+    assert!(engine.search(vec![], 1).is_err());
 }
 
 /// REGRESSION: a malformed argument used to throw while wasm-bindgen still

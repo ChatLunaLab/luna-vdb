@@ -244,7 +244,7 @@ jobs:
       # the source of truth for that number. Bump the two together.
       - uses: taiki-e/install-action@v2
         with:
-          tool: wasm-pack,wasm-bindgen-cli@0.2.129
+          tool: wasm-pack,wasm-bindgen-cli@0.2.130
 
       # `wasm-opt` comes from binaryen and is not on crates.io — `cargo install
       # wasm-opt` fails. `scripts/build.sh` treats it as optional, so the
@@ -277,6 +277,9 @@ jobs:
 
       - name: Smoke test the browser bundle (scalar fallback path)
         run: node tests/js/smoke-browser.mjs
+
+      - name: Runtime, worker, and persistent store test suite
+        run: node tests/js/runtime.mjs
 
       # The opcode assertions live here rather than in the JS smoke test,
       # because they need a real decoder.

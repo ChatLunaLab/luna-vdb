@@ -281,7 +281,7 @@ pub fn decompress(src: &[u8], expected_len: usize) -> EngineResult<Vec<u8>> {
             .checked_add(MIN_MATCH)
             .ok_or_else(|| EngineError::corrupt("lz4: match length overflow"))?;
 
-        let mut src_pos = dst.len() - offset;
+        let src_start = dst.len() - offset;
         // Written as a subtraction: `dst.len() + match_len` can wrap on wasm32
         // for a crafted length, slip under the limit, and panic in `reserve`.
         // `dst.len() <= expected_len` holds throughout, so this cannot wrap.
@@ -292,10 +292,9 @@ pub fn decompress(src: &[u8], expected_len: usize) -> EngineResult<Vec<u8>> {
         // Byte-at-a-time on purpose: `offset` can be 1, so a bulk copy would
         // read bytes it has not written yet.
         dst.reserve(match_len);
-        for _ in 0..match_len {
+        for src_pos in (src_start..).take(match_len) {
             let byte = dst[src_pos];
             dst.push(byte);
-            src_pos += 1;
         }
     }
 
