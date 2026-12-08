@@ -1,6 +1,6 @@
 [package]
 name = "luna-vdb"
-version = "1.0.0"
+version = "1.1.0"
 authors = ["dingyi <dingyi222666@foxmail.com>"]
 edition = "2024"
 description = "Lightweight local vector database: IVF search with SIMD kernels, for native Rust and WebAssembly (Node.js and the browser)"

@@ -1,6 +1,6 @@
 {
   "name": "@chatluna/luna-vdb",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lightweight local vector database for Node.js and the browser, compiled to WebAssembly",
   "keywords": [
     "rust",
