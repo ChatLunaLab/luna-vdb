@@ -465,6 +465,47 @@ class LunaWorker {
     })
   }
 
+  upsertFlatWithPayloads(ids, data, dim, payloads) {
+    return this._enqueue(async () => {
+      await this._ensureReady()
+      if (!this._useWorker) {
+        this._localDb.upsertFlatWithPayloads(ids, data, dim, payloads)
+        return
+      }
+      if (!(data instanceof Float32Array)) {
+        throw new TypeError('data must be a Float32Array')
+      }
+      const copy = data.slice()
+      await this._host.call(
+        'upsertFlatWithPayloads',
+        this._handleId,
+        { ids, data: copy, dim, payloads },
+        [copy.buffer],
+      )
+    })
+  }
+
+  setPayloads(ids, payloads) {
+    return this._enqueue(async () => {
+      await this._ensureReady()
+      if (!this._useWorker) {
+        this._localDb.setPayloads(ids, payloads)
+        return
+      }
+      await this._host.call('setPayloads', this._handleId, { ids, payloads })
+    })
+  }
+
+  getPayload(id) {
+    return this._enqueue(async () => {
+      await this._ensureReady()
+      if (!this._useWorker) {
+        return this._localDb.getPayload(id)
+      }
+      return this._host.call('getPayload', this._handleId, { id })
+    })
+  }
+
   remove(ids) {
     return this._enqueue(async () => {
       await this._ensureReady()
@@ -498,25 +539,35 @@ class LunaWorker {
     })
   }
 
-  search(query, k) {
+  search(query, k, options) {
     return this._enqueue(async () => {
       await this._ensureReady()
       if (!this._useWorker) {
-        return this._localDb.search(query, k)
+        return this._localDb.search(query, k, options)
       }
       const typed = toFloat32Query(query)
-      return this._host.call('search', this._handleId, { query: typed, k }, [typed.buffer])
+      return this._host.call(
+        'search',
+        this._handleId,
+        { query: typed, k, options },
+        [typed.buffer],
+      )
     })
   }
 
-  searchExact(query, k) {
+  searchExact(query, k, options) {
     return this._enqueue(async () => {
       await this._ensureReady()
       if (!this._useWorker) {
-        return this._localDb.searchExact(query, k)
+        return this._localDb.searchExact(query, k, options)
       }
       const typed = toFloat32Query(query)
-      return this._host.call('searchExact', this._handleId, { query: typed, k }, [typed.buffer])
+      return this._host.call(
+        'searchExact',
+        this._handleId,
+        { query: typed, k, options },
+        [typed.buffer],
+      )
     })
   }
 

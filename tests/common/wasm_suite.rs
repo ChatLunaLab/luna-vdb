@@ -51,6 +51,7 @@ fn generate_prefixed(count: usize, dim: usize, seed: u64, prefix: &str) -> Vec<E
         .map(|i| EmbeddedResource {
             id: format!("{prefix}{i}"),
             embeddings: (0..dim).map(|_| next()).collect(),
+            payload: None,
         })
         .collect()
 }
@@ -174,10 +175,12 @@ pub fn test_new_with_a_resource_indexes_it() {
         EmbeddedResource {
             id: "a".to_string(),
             embeddings: vec![1.0, 0.0],
+            payload: None,
         },
         EmbeddedResource {
             id: "b".to_string(),
             embeddings: vec![0.0, 1.0],
+            payload: None,
         },
     ]))
     .expect("construct");
@@ -193,10 +196,12 @@ pub fn test_new_with_a_resource_indexes_it() {
             EmbeddedResource {
                 id: "a".to_string(),
                 embeddings: vec![1.0],
+                payload: None,
             },
             EmbeddedResource {
                 id: "a".to_string(),
                 embeddings: vec![2.0],
+                payload: None,
             },
         ]))
         .is_err()
@@ -212,10 +217,12 @@ pub fn test_index_and_size() {
             EmbeddedResource {
                 id: "1".to_string(),
                 embeddings: vec![0.1, 0.2, 0.3],
+                payload: None,
             },
             EmbeddedResource {
                 id: "2".to_string(),
                 embeddings: vec![0.4, 0.5, 0.6],
+                payload: None,
             },
         ]))
         .expect("index");
@@ -271,6 +278,7 @@ pub fn test_search_ranks_neighbours() {
                 .map(|(id, embeddings)| EmbeddedResource {
                     id: id.to_string(),
                     embeddings: embeddings.clone(),
+                    payload: None,
                 })
                 .collect(),
         ))
@@ -419,6 +427,7 @@ pub fn test_add_and_remove() {
         .add(resource(vec![EmbeddedResource {
             id: "3".to_string(),
             embeddings: vec![0.7, 0.8, 0.9],
+            payload: None,
         }]))
         .expect("add");
     assert_eq!(engine.size(), 1);
@@ -445,6 +454,7 @@ pub fn test_clear_stays_usable() {
         .add(resource(vec![EmbeddedResource {
             id: "after".to_string(),
             embeddings: vec![1.0; 16],
+            payload: None,
         }]))
         .expect("add after clear");
 
@@ -479,6 +489,7 @@ pub fn test_duplicate_id_throws() {
         .add(resource(vec![EmbeddedResource {
             id: "dup".to_string(),
             embeddings: vec![0.1, 0.2, 0.3],
+            payload: None,
         }]))
         .expect("first add");
 
@@ -486,6 +497,7 @@ pub fn test_duplicate_id_throws() {
         .add(resource(vec![EmbeddedResource {
             id: "dup".to_string(),
             embeddings: vec![0.4, 0.5, 0.6],
+            payload: None,
         }]))
         .expect_err("duplicate id must be reported");
     assert!(
@@ -506,6 +518,7 @@ pub fn test_dimension_mismatch_throws() {
         .add(resource(vec![EmbeddedResource {
             id: "a".to_string(),
             embeddings: vec![0.1; 8],
+            payload: None,
         }]))
         .expect("add");
 
@@ -514,6 +527,7 @@ pub fn test_dimension_mismatch_throws() {
             .add(resource(vec![EmbeddedResource {
                 id: "b".to_string(),
                 embeddings: vec![0.1; 4],
+                payload: None,
             }]))
             .is_err(),
         "dimension mismatch must be reported"
@@ -567,10 +581,12 @@ pub fn test_upsert_and_strict_query_dimension() {
             EmbeddedResource {
                 id: "a".to_string(),
                 embeddings: vec![1.0, 0.0],
+                payload: None,
             },
             EmbeddedResource {
                 id: "a".to_string(),
                 embeddings: vec![0.0, 2.0],
+                payload: None,
             },
         ]))
         .expect("upsert");
@@ -874,10 +890,12 @@ pub fn test_cosine_is_scale_invariant() {
             EmbeddedResource {
                 id: "x".to_string(),
                 embeddings: vec![1.0, 0.0, 0.0],
+                payload: None,
             },
             EmbeddedResource {
                 id: "y".to_string(),
                 embeddings: vec![0.0, 1.0, 0.0],
+                payload: None,
             },
         ]))
         .expect("index");
@@ -906,10 +924,12 @@ pub fn test_dot_product() {
             EmbeddedResource {
                 id: "small".to_string(),
                 embeddings: vec![1.0, 0.0],
+                payload: None,
             },
             EmbeddedResource {
                 id: "big".to_string(),
                 embeddings: vec![5.0, 0.0],
+                payload: None,
             },
         ]))
         .expect("index");

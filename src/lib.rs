@@ -35,7 +35,7 @@ mod utils;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
-pub use engine::{Distance, EngineError};
+pub use engine::{Distance, EngineError, Quantization};
 #[cfg(target_arch = "wasm32")]
 pub use wasm::*;
 

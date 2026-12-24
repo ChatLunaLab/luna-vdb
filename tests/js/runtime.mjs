@@ -573,25 +573,18 @@ await test('(e) LunaStore CRC-32 corruption detection & metric mismatch guard', 
       await wrongMetric.dispose()
     }
 
-    // 2. Flip a byte in payloads.json -> CRC-32 catches it!
+    // 2. Verify new namespaces store payloads inside unified v3 .lvdb (no .payloads.json sidecar),
+    //    and flipping a byte in .lvdb catches payload/vector corruption via LVD3 CRC-32!
     const nsDir = path.join(dir, 'namespaces')
     const files = await fs.readdir(nsDir)
-    const payloadFile = path.join(nsDir, files.find((f) => f.endsWith('.payloads.json')))
+    assert.equal(
+      files.find((f) => f.endsWith('.payloads.json')),
+      undefined,
+      'new namespaces must embed payloads in v3 .lvdb without writing .payloads.json',
+    )
     const snapshotFile = path.join(nsDir, files.find((f) => f.endsWith('.lvdb')))
     const catalogFile = path.join(dir, 'catalog.json')
 
-    const origPayload = await fs.readFile(payloadFile)
-    const tamperedPayload = Buffer.from(origPayload.toString('utf8').replace('true', 'false'), 'utf8')
-    await fs.writeFile(payloadFile, tamperedPayload)
-    const sPayload = createLunaStore({ dir })
-    try {
-      await assert.rejects(() => sPayload.search('ns1', [1, 0, 0]), /checksum mismatch/)
-    } finally {
-      await sPayload.dispose()
-      await fs.writeFile(payloadFile, origPayload)
-    }
-
-    // 3. Flip a byte in .lvdb snapshot -> LVD2 CRC-32 catches it!
     const origSnap = await fs.readFile(snapshotFile)
     const badSnap = Buffer.from(origSnap)
     badSnap[badSnap.length - 1] ^= 0xff
@@ -604,7 +597,7 @@ await test('(e) LunaStore CRC-32 corruption detection & metric mismatch guard', 
       await fs.writeFile(snapshotFile, origSnap)
     }
 
-    // 4. Flip a byte in catalog.json -> CRC-32 catches it!
+    // 3. Flip a byte in catalog.json -> CRC-32 catches it!
     const origCatalog = await fs.readFile(catalogFile)
     const badCatalog = Buffer.from(origCatalog.toString('utf8').replace('ns1', 'ns2'), 'utf8')
     await fs.writeFile(catalogFile, badCatalog)
@@ -614,6 +607,618 @@ await test('(e) LunaStore CRC-32 corruption detection & metric mismatch guard', 
     } finally {
       await sCat.dispose()
       await fs.writeFile(catalogFile, origCatalog)
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (f) Iteration 3: Structured filter pushdown, cold/live stats, legacy migration, RaBitQ4
+// ---------------------------------------------------------------------------
+
+await test('(f) structured metadata filter pushdown (2% selectivity), dot-paths, and invalid operator rejection', async () => {
+  const { createLunaStore, LunaVDB } = await import('@chatluna/luna-vdb')
+
+  // Direct LunaVDB structured filter + enriched stats + TypeError on invalid $op
+  const db = new LunaVDB({ distance: 'cosine', ivfThreshold: 256 })
+  try {
+    db.upsert({
+      embeddings: [
+        { id: 'a', embeddings: [1, 0, 0, 0], payload: { kbId: 'kb-1', score: 10, tags: ['rust', 'wasm'], meta: { folder: 'docs' } } },
+        { id: 'b', embeddings: [0.9, 0.1, 0, 0], payload: { kbId: 'kb-1', score: 25, status: null, tags: ['js'] } },
+        { id: 'c', embeddings: [0, 1, 0, 0], payload: { kbId: 'kb-2', score: 30, status: 'archived' } },
+        { id: 'd', embeddings: [0, 0, 1, 0] },
+      ],
+    })
+    assert.deepEqual(db.getPayload('a'), { kbId: 'kb-1', score: 10, tags: ['rust', 'wasm'], meta: { folder: 'docs' } })
+    assert.equal(db.getPayload('d'), undefined)
+
+    const res = db.search([1, 0, 0, 0], 5, {
+      filter: { 'meta.folder': 'docs', tags: { $contains: 'wasm' }, score: { $gte: 10 } },
+      includePayload: true,
+    })
+    assert.equal(res.totalMatched, 1)
+    assert.equal(res.neighbors.length, 1)
+    assert.equal(res.neighbors[0].id, 'a')
+    assert.deepEqual(res.neighbors[0].payload, { kbId: 'kb-1', score: 10, tags: ['rust', 'wasm'], meta: { folder: 'docs' } })
+
+    // Strict Missing vs null
+    const nullOnly = db.search([1, 0, 0, 0], 5, { filter: { status: null } })
+    assert.deepEqual(nullOnly.neighbors.map((n) => n.id), ['b'])
+    const existsTrue = db.search([1, 0, 0, 0], 5, { filter: { status: { $exists: true } } })
+    assert.deepEqual(new Set(existsTrue.neighbors.map((n) => n.id)), new Set(['b', 'c']))
+
+    // Unknown $ operator throws TypeError without locking the handle
+    assert.throws(() => db.search([1, 0, 0, 0], 5, { filter: { $regex: '.*' } }), TypeError)
+    assert.throws(() => db.search([1, 0, 0, 0], 5, { filter: { kbId: { $unknownOp: 1 } } }), TypeError)
+    assert.equal(db.size(), 4)
+
+    const stats = db.stats()
+    assert.equal(stats.exact, true)
+    assert.equal(stats.payloadCount, 3)
+    assert.ok(stats.metadataBytes > 0)
+    assert.ok(stats.indexedFields >= 3)
+  } finally {
+    db.free()
+  }
+
+  // LunaStore pushdown structured filter at 2% selectivity vs JS callback filter
+  await withTempDir(async (dir) => {
+    const store = createLunaStore({
+      dir,
+      metric: 'cosine',
+      indexOptions: { ivfThreshold: 256 },
+    })
+    try {
+      const N = 1500
+      const dim = 32
+      const items = []
+      for (let i = 0; i < N; i += 1) {
+        items.push({
+          id: `item-${i}`,
+          embedding: makeVector(i + 100, dim),
+          payload: {
+            kbId: i % 50 === 0 ? 'rare-kb' : `kb-${i % 10}`, // 2% selectivity = 30 items
+            score: i,
+            tags: i % 50 === 0 ? ['target', 'alpha'] : ['common'],
+            nested: { tier: i % 2 === 0 ? 'pro' : 'free' },
+          },
+        })
+      }
+      await store.upsert('pushdown-ns', items)
+
+      const q = makeVector(777_777, dim)
+      const structuredHits = await store.search('pushdown-ns', q, {
+        topK: 10,
+        filter: { kbId: 'rare-kb', tags: { $contains: 'target' }, 'nested.tier': 'pro' },
+      })
+      const callbackHits = await store.search('pushdown-ns', q, {
+        topK: 10,
+        exact: true,
+        filter: (p) => p && p.kbId === 'rare-kb' && Array.isArray(p.tags) && p.tags.includes('target') && p.nested?.tier === 'pro',
+      })
+      assert.equal(structuredHits.length, 10)
+      assert.deepEqual(
+        structuredHits.map((h) => h.id),
+        callbackHits.map((h) => h.id),
+        '2% selectivity pushdown filter must match exact ground truth 100%',
+      )
+
+      // Pagination via offset works on pushdown filter
+      const page2 = await store.search('pushdown-ns', q, {
+        topK: 3,
+        offset: 3,
+        filter: { kbId: 'rare-kb', tags: { $contains: 'target' }, 'nested.tier': 'pro' },
+      })
+      assert.deepEqual(
+        page2.map((h) => h.id),
+        structuredHits.slice(3, 6).map((h) => h.id),
+      )
+
+      // Invalid structured filter rejects with TypeError
+      await assert.rejects(
+        () => store.search('pushdown-ns', q, { filter: { kbId: { $badOp: 'x' } } }),
+        TypeError,
+      )
+    } finally {
+      await store.dispose()
+    }
+  })
+})
+
+await test('(f) LunaStore zero-wakeup cold stats, live stats, and missing namespace stats', async () => {
+  const { createLunaStore } = await import('@chatluna/luna-vdb')
+
+  await withTempDir(async (dir) => {
+    const writer = createLunaStore({
+      dir,
+      metric: 'cosine',
+      quantization: 'rabitq4',
+      indexOptions: { ivfThreshold: 256 },
+    })
+    const dim = 64
+    const items = Array.from({ length: 400 }, (_, i) => ({
+      id: `r-${i}`,
+      embedding: makeVector(i + 1, dim),
+      payload: { idx: i, tag: i % 5 === 0 ? 'hit' : 'miss' },
+    }))
+    await writer.upsert('quant-ns', items)
+    await writer.dispose()
+
+    // Fresh store: Worker is NOT active yet!
+    const reader = createLunaStore({
+      dir,
+      metric: 'cosine',
+      quantization: 'rabitq4',
+      indexOptions: { ivfThreshold: 256 },
+    })
+    try {
+      assert.equal(reader.isWorkerActive, false)
+
+      // Missing namespace
+      const missing = await reader.stats('does-not-exist')
+      assert.equal(missing.exists, false)
+      assert.equal(missing.count, 0)
+      assert.equal(missing.exact, true)
+      assert.equal(missing.indexed, false)
+      assert.equal(missing.bytes, 0)
+      assert.equal(missing.loaded, false)
+      assert.equal(reader.isWorkerActive, false, 'missing stats must not wake Worker')
+
+      // Cold namespace stats MUST NOT wake the Worker!
+      const t0 = performance.now()
+      const cold = await reader.stats('quant-ns')
+      const elapsedMs = performance.now() - t0
+      assert.equal(reader.isWorkerActive, false, 'cold stats() must NOT wake Worker or deserialize .lvdb')
+      assert.equal(cold.exists, true)
+      assert.equal(cold.loaded, false)
+      assert.equal(cold.count, 400)
+      assert.equal(cold.dimension, dim)
+      assert.equal(cold.metric, 'cosine')
+      assert.equal(cold.indexed, true)
+      assert.equal(cold.exact, false)
+      assert.equal(cold.quantization, 'rabitq4')
+      assert.ok(cold.bytes > 0)
+      assert.equal(cold.memoryBytes, undefined)
+      console.log(`       cold stats() answered in ${elapsedMs.toFixed(2)}ms with workerActive=false`)
+
+      // Live stats wakes Worker and merges live WASM diagnostics
+      const live = await reader.stats('quant-ns', { live: true })
+      assert.equal(reader.isWorkerActive, true)
+      assert.equal(live.exists, true)
+      assert.equal(live.loaded, true)
+      assert.equal(live.count, 400)
+      assert.equal(live.quantization, 'rabitq4')
+      assert.equal(live.payloadCount, 400)
+      assert.ok(live.memoryBytes > 0)
+      assert.ok(live.metadataBytes > 0)
+      assert.ok(live.nlist > 0)
+      assert.ok(typeof live.simd === 'string' && live.simd.length > 0)
+
+      // Structured filtered search works on RaBitQ4 persisted namespace too!
+      const hits = await reader.search('quant-ns', makeVector(1, dim), {
+        topK: 5,
+        filter: { tag: 'hit' },
+      })
+      assert.equal(hits.length, 5)
+      for (const hit of hits) {
+        assert.equal(hit.payload.tag, 'hit')
+      }
+    } finally {
+      await reader.dispose()
+    }
+  })
+})
+
+await test('(f) transparent zero-downtime legacy v2 + .payloads.json migration & CRC-32 validation', async () => {
+  const crypto = await import('node:crypto')
+  const { createLunaStore, LunaVDB, snapshotVersion } = await import('@chatluna/luna-vdb')
+  const { crc32Hex } = require(path.join(repoRoot, 'pkg', 'crc32.cjs'))
+
+  const encodeLegacyEnvelope = (obj) => {
+    const body = JSON.stringify(obj)
+    const crc32 = crc32Hex(Buffer.from(body, 'utf8'))
+    return Buffer.from(JSON.stringify({ version: 1, crc32, body }), 'utf8')
+  }
+
+  await withTempDir(async (dir) => {
+    const ns = 'legacy-kb'
+    const fileId = crypto.createHash('sha256').update(ns, 'utf8').digest('hex')
+    const nsDir = path.join(dir, 'namespaces')
+    await fs.mkdir(nsDir, { recursive: true })
+
+    // Create a genuine v2 snapshot (no embedded payloads) + legacy .payloads.json + v1 catalog.json.
+    const db = new LunaVDB({ distance: 'cosine' })
+    db.upsert({
+      embeddings: [
+        { id: 'old-1', embeddings: [1, 0, 0, 0] },
+        { id: 'old-2', embeddings: [0, 1, 0, 0] },
+      ],
+    })
+    const v2Snap = db.serialize(true)
+    db.free()
+    assert.equal(snapshotVersion(v2Snap), 2)
+
+    const snapPath = path.join(nsDir, `${fileId}.lvdb`)
+    const payloadsPath = path.join(nsDir, `${fileId}.payloads.json`)
+    const catalogPath = path.join(dir, 'catalog.json')
+
+    const origPayloadsBytes = encodeLegacyEnvelope({
+      'old-1': { source: 'legacy', rank: 1 },
+      'old-2': { source: 'legacy', rank: 2 },
+    })
+    await fs.writeFile(snapPath, v2Snap)
+    await fs.writeFile(payloadsPath, origPayloadsBytes)
+    await fs.writeFile(
+      catalogPath,
+      encodeLegacyEnvelope({
+        version: 1,
+        metric: 'cosine',
+        namespaces: {
+          [ns]: { fileId, metric: 'cosine', dimension: 4, count: 2, updatedAt: 1700000000000 },
+        },
+      }),
+    )
+
+    // 1. Corrupt legacy .payloads.json -> CRC-32 still catches it cleanly!
+    const tampered = Buffer.from(origPayloadsBytes.toString('utf8').replace('legacy', 'broken'), 'utf8')
+    await fs.writeFile(payloadsPath, tampered)
+    const badStore = createLunaStore({ dir })
+    try {
+      await assert.rejects(() => badStore.search(ns, [1, 0, 0, 0]), /checksum mismatch/)
+    } finally {
+      await badStore.dispose()
+      await fs.writeFile(payloadsPath, origPayloadsBytes)
+    }
+
+    // 2. Load legacy store -> payloads injected into Rust, pushdown filter works immediately!
+    const store = createLunaStore({ dir })
+    try {
+      const hits = await store.search(ns, [1, 0, 0, 0], {
+        topK: 5,
+        filter: { source: 'legacy', rank: { $gte: 2 } },
+      })
+      assert.equal(hits.length, 1)
+      assert.equal(hits[0].id, 'old-2')
+      assert.deepEqual(hits[0].payload, { source: 'legacy', rank: 2 })
+
+      // 3. Next write upgrades snapshot to unified v3 .lvdb and removes legacy .payloads.json!
+      await store.upsert(ns, [
+        { id: 'new-3', embedding: [0, 0, 1, 0], payload: { source: 'v3', rank: 3 } },
+      ])
+    } finally {
+      await store.dispose()
+    }
+
+    const migratedSnap = await fs.readFile(snapPath)
+    assert.equal(snapshotVersion(migratedSnap), 3, 'migrated snapshot must be LVD3 v3')
+    await assert.rejects(() => fs.stat(payloadsPath), /ENOENT/)
+
+    // 4. Reopen after migration: both old and new payloads survive in unified v3 .lvdb!
+    const reopened = createLunaStore({ dir })
+    try {
+      const all = await reopened.search(ns, [1, 0, 0, 0], { topK: 5 })
+      const byId = new Map(all.map((h) => [h.id, h.payload]))
+      assert.deepEqual(byId.get('old-1'), { source: 'legacy', rank: 1 })
+      assert.deepEqual(byId.get('old-2'), { source: 'legacy', rank: 2 })
+      assert.deepEqual(byId.get('new-3'), { source: 'v3', rank: 3 })
+    } finally {
+      await reopened.dispose()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (g) Iteration 4: Persistent Fulltext Store (LFS1 + WAL + Compaction) & Hybrid
+// ---------------------------------------------------------------------------
+
+await test('(g) LunaFulltext standalone + LunaPagedSegment + createLunaFulltextStore (boost, loose, filter, WAL crash recovery, flush & K-way compaction)', async () => {
+  const crypto = await import('node:crypto')
+  const {
+    LunaFulltext,
+    LunaPagedSegment,
+    createLunaFulltextStore,
+    fuseRankings,
+    tokenizeText,
+  } = await import('@chatluna/luna-vdb')
+
+  // 1. Direct tokenizer & LunaFulltext serialize/deserialize roundtrip
+  assert.deepEqual(tokenizeText('camelCase_v2 全文搜索'), ['camel', 'case', 'v2', '全文', '文搜', '搜索'])
+  const ft = new LunaFulltext()
+  try {
+    ft.upsert([
+      { id: 'a', fields: { title: 'Rust Engine', body: 'fast wasm fulltext search' }, payload: { lang: 'en', score: 10 } },
+      { id: 'b', fields: { title: '中文引擎', body: '持久化全文检索与分段合并' }, payload: { lang: 'zh', score: 20 } },
+    ])
+    assert.equal(ft.len(), 2)
+    const snap = ft.serialize()
+    const ft2 = LunaFulltext.deserialize(snap)
+    try {
+      assert.equal(ft2.len(), 2)
+      const zhHits = ft2.search('全文检索', { includePayload: true })
+      assert.equal(zhHits.length, 1)
+      assert.equal(zhHits[0].id, 'b')
+      assert.deepEqual(zhHits[0].payload, { lang: 'zh', score: 20 })
+    } finally {
+      ft2.free()
+    }
+
+    // LunaPagedSegment.fromBytes works in browser / in-memory mode too!
+    const seg = LunaPagedSegment.fromBytes(snap)
+    try {
+      assert.equal(seg.docCount(), 2)
+      assert.equal(seg.findDocId('b'), 1)
+      assert.equal(seg.findDocId('missing'), undefined)
+      const hits = seg.search('wasm', { includePayload: true })
+      assert.equal(hits.length, 1)
+      assert.equal(hits[0].id, 'a')
+    } finally {
+      seg.free()
+    }
+  } finally {
+    ft.free()
+  }
+
+  // 2. Persistent createLunaFulltextStore: WAL, boost, loose, structured & callback filters,
+  //    cold stats without Worker wakeup, crash-safe partial WAL tail, flush & K-way merge!
+  await withTempDir(async (dir) => {
+    const store = createLunaFulltextStore({
+      dir,
+      flushThreshold: 10,
+      mergeSegmentThreshold: 3,
+      tombstoneRatioThreshold: 0.3,
+    })
+    assert.equal(store.name, 'luna-vdb')
+    assert.equal(store.mode, 'fulltext')
+
+    try {
+      // Batch 1 (5 docs — stays in WAL + MemSegment)
+      await store.upsert('kb/notes', [
+        {
+          id: 'doc-1',
+          fields: { title: 'javascript compiler architecture', body: 'general web notes' },
+          payload: { kb: 'kb-1', status: 'active', tags: ['js', 'compiler'] },
+        },
+        {
+          id: 'doc-2',
+          fields: { title: 'general notes', body: 'javascript compiler compiler guide' },
+          payload: { kb: 'kb-1', status: 'active', tags: ['js'] },
+        },
+        {
+          id: 'doc-3',
+          fields: { title: 'javascripting plugins', body: 'compaction and segment merge' },
+          payload: { kb: 'kb-2', status: 'archived', tags: ['plugin'] },
+        },
+        {
+          id: 'doc-4',
+          fields: { title: '持久化全文搜索', body: '向量数据库混合检索与分页' },
+          payload: { kb: 'kb-1', status: 'active', tags: ['zh'] },
+        },
+        {
+          id: 'doc-5',
+          tokens: { content: ['custom_intl_tok', 'exact_only'] },
+          payload: { kb: 'kb-2', status: 'active', tags: ['pretok'] },
+        },
+      ])
+
+      // Dynamic field boost flips ranking!
+      const titleBoostHits = await store.search('kb/notes', 'javascript', {
+        boost: { title: 5, body: 1 },
+      })
+      assert.equal(titleBoostHits[0].id, 'doc-1')
+
+      const bodyBoostHits = await store.search('kb/notes', 'javascript', {
+        boost: { title: 0.2, body: 5 },
+      })
+      assert.equal(bodyBoostHits[0].id, 'doc-2')
+
+      // Loose prefix (`len >= 3`) + 1-edit typo (`len >= 5`)
+      const prefixHits = await store.search('kb/notes', 'javascr', { loose: true })
+      assert.ok(prefixHits.some((h) => h.id === 'doc-3'))
+
+      const typoHits = await store.search('kb/notes', 'compation', { loose: true })
+      assert.equal(typoHits.length, 1)
+      assert.equal(typoHits[0].id, 'doc-3')
+
+      // Structured #1135 filter AND JS callback filter
+      const structHits = await store.search('kb/notes', 'javascript', {
+        filter: { kb: 'kb-1', tags: { $contains: 'compiler' } },
+      })
+      assert.equal(structHits.length, 1)
+      assert.equal(structHits[0].id, 'doc-1')
+      assert.deepEqual(structHits[0].payload.tags, ['js', 'compiler'])
+
+      const cbHits = await store.search('kb/notes', 'javascript', {
+        filter: (p) => p && p.tags && p.tags.includes('compiler'),
+      })
+      assert.deepEqual(cbHits.map((h) => h.id), ['doc-1'])
+
+      // Pre-tokenized query matches pre-tokenized document!
+      const preTokHits = await store.search('kb/notes', '', {
+        queryTokens: ['custom_intl_tok'],
+      })
+      assert.equal(preTokHits.length, 1)
+      assert.equal(preTokHits[0].id, 'doc-5')
+
+      // Trigger multiple segment flushes (>= 10 docs each) + K-way compaction (> 3 segments)!
+      for (let batch = 0; batch < 4; batch += 1) {
+        const batchDocs = Array.from({ length: 12 }, (_, j) => ({
+          id: `bulk-${batch}-${j}`,
+          fields: {
+            title: `segment batch ${batch} item ${j}`,
+            body: `persistent fulltext index chunk ${batch * 12 + j} 搜索测试`,
+          },
+          payload: { kb: batch % 2 === 0 ? 'kb-even' : 'kb-odd', batch },
+        }))
+        await store.upsert('kb/notes', batchDocs)
+      }
+
+      const afterCompaction = await store.stats('kb/notes', { live: true })
+      assert.equal(afterCompaction.count, 5 + 48)
+      assert.ok(afterCompaction.segments <= 3, `expected K-way compaction to keep segments <= 3, got ${afterCompaction.segments}`)
+
+      // Remove a doc & update another doc in immutable segments (creates tombstones + WAL)
+      await store.remove('kb/notes', ['doc-2', 'bulk-0-0'])
+      await store.upsert('kb/notes', [
+        {
+          id: 'doc-4',
+          fields: { title: '持久化全文搜索更新版', body: 'updated version two' },
+          payload: { kb: 'kb-1', status: 'updated' },
+        },
+      ])
+    } finally {
+      await store.dispose()
+    }
+
+    // Simulate a crash mid-WAL write by appending truncated garbage bytes to wal.log!
+    const fileId = crypto.createHash('sha256').update('kb/notes', 'utf8').digest('hex')
+    const walPath = path.join(dir, 'namespaces', fileId, 'wal.log')
+    await fs.appendFile(walPath, Buffer.from([0x4c, 0x57, 0xff, 0x00, 0x00, 0x00, 0x12, 0x34]))
+
+    // Reopen fresh store: verify cold stats (<1ms, Worker NOT active!) AND crash-safe WAL replay!
+    const reopened = createLunaFulltextStore({ dir })
+    try {
+      assert.equal(reopened.isWorkerActive, false)
+      const cold = await reopened.stats('kb/notes')
+      assert.equal(reopened.isWorkerActive, false, 'cold fulltext stats() must NOT wake Worker')
+      assert.equal(cold.exists, true)
+      assert.equal(cold.loaded, false)
+      assert.equal(cold.count, 51)
+      assert.ok(cold.bytes > 0)
+
+      assert.deepEqual(await reopened.listNamespaces(), ['kb/notes'])
+
+      // Search replays WAL (ignoring corrupt tail) and opens paged segments!
+      const updated = await reopened.search('kb/notes', '更新版')
+      assert.equal(updated.length, 1)
+      assert.equal(updated[0].id, 'doc-4')
+      assert.equal(updated[0].payload.status, 'updated')
+
+      // Deleted docs never resurface after restart
+      const deletedRes = await reopened.search('kb/notes', 'javascript', {
+        filter: { kb: 'kb-1' },
+      })
+      assert.deepEqual(deletedRes.map((h) => h.id), ['doc-1'])
+
+      // Explicit compact() merges all segments + MemSegment cleanly
+      await reopened.compact('kb/notes')
+      const postCompact = await reopened.stats('kb/notes', { live: true })
+      assert.equal(postCompact.segments, 1)
+      assert.equal(postCompact.deleted, 0)
+      assert.equal(postCompact.count, 51)
+
+      await reopened.clear('kb/notes')
+      assert.deepEqual(await reopened.listNamespaces(), [])
+      assert.equal((await reopened.stats('kb/notes')).exists, false)
+    } finally {
+      await reopened.dispose()
+    }
+  })
+
+  // Direct fuseRankings helper sanity
+  const fused = fuseRankings(
+    [{ id: 'a', score: 0.1 }, { id: 'b', score: 0.2 }],
+    [{ id: 'b', score: 9.0 }, { id: 'c', score: 5.0 }],
+    { method: 'rrf', k: 60, topK: 3 },
+  )
+  assert.equal(fused[0].id, 'b')
+  assert.ok(Math.abs(fused[0].vectorScore - 0.2) < 1e-6)
+  assert.ok(Math.abs(fused[0].textScore - 9.0) < 1e-6)
+})
+
+await test('(g) createLunaStore({ mode: "hybrid" }): upsertHybrid, hybridSearch (RRF + linear + structured filter + restart recovery)', async () => {
+  const { createLunaStore } = await import('@chatluna/luna-vdb')
+
+  await withTempDir(async (dir) => {
+    const store = createLunaStore({
+      dir,
+      mode: 'hybrid',
+      metric: 'cosine',
+      flushThreshold: 100,
+    })
+    try {
+      await store.upsertHybrid('docs', [
+        {
+          id: 'h-1',
+          embedding: [1, 0, 0, 0],
+          fields: { title: 'Vector Quantization', body: 'RaBitQ4 and SQ8 compression' },
+          payload: { kb: 'kb-a', year: 2026 },
+        },
+        {
+          id: 'h-2',
+          embedding: [0.9, 0.1, 0, 0],
+          fields: { title: 'BM25F Fulltext Search', body: 'Block-Max WAND and RaBitQ4 hybrid retrieval' },
+          payload: { kb: 'kb-a', year: 2026 },
+        },
+        {
+          id: 'h-3',
+          embedding: [0, 1, 0, 0],
+          fields: { title: 'BM25F Fulltext Engine', body: 'Block-Max WAND paged segments' },
+          payload: { kb: 'kb-a', year: 2025 },
+        },
+        {
+          id: 'h-4',
+          embedding: [1, 0, 0, 0],
+          fields: { title: 'Filtered Out', body: 'Block-Max WAND RaBitQ4' },
+          payload: { kb: 'kb-b', year: 2026 },
+        },
+      ])
+
+      // RRF hybrid search with structured filter excludes h-4 (kb-b) and ranks h-2 #1
+      // because h-2 scores high in BOTH vector similarity and text BM25F!
+      const rrfHits = await store.hybridSearch('docs', {
+        embedding: [1, 0, 0, 0],
+        query: 'Block-Max WAND RaBitQ4',
+        fusion: 'rrf',
+        rrfK: 60,
+        filter: { kb: 'kb-a' },
+        topK: 3,
+      })
+      assert.equal(rrfHits.length, 3)
+      assert.equal(rrfHits[0].id, 'h-2')
+      assert.ok(rrfHits[0].vectorScore !== undefined)
+      assert.ok(rrfHits[0].textScore !== undefined)
+      assert.deepEqual(rrfHits[0].payload, { kb: 'kb-a', year: 2026 })
+      assert.ok(rrfHits.every((h) => h.id !== 'h-4'))
+
+      // Linear fusion with alpha=0.8 favors vector-closest h-1 over text-only h-3
+      const linHits = await store.hybridSearch('docs', {
+        embedding: [1, 0, 0, 0],
+        query: 'BM25F paged segments',
+        fusion: 'linear',
+        alpha: 0.8,
+        filter: { kb: 'kb-a', year: { $gte: 2025 } },
+        topK: 3,
+      })
+      assert.equal(linHits.length, 3)
+      assert.ok(linHits[0].score > 0 && linHits[0].score <= 1.0001)
+
+      // Remove h-1 removes from BOTH vector and fulltext sides
+      await store.remove('docs', ['h-1'])
+    } finally {
+      await store.dispose()
+    }
+
+    // Reopen fresh hybrid store and verify persistence + deletion across restart!
+    const reopened = createLunaStore({ dir, mode: 'hybrid', metric: 'cosine' })
+    try {
+      const st = await reopened.stats('docs')
+      assert.equal(st.exists, true)
+      assert.equal(st.count, 3)
+      assert.equal(st.fulltext.count, 3)
+
+      const hits = await reopened.hybridSearch('docs', {
+        embedding: [1, 0, 0, 0],
+        query: 'Block-Max WAND',
+        filter: { kb: 'kb-a' },
+        topK: 5,
+      })
+      assert.ok(hits.every((h) => h.id !== 'h-1' && h.id !== 'h-4'))
+      assert.equal(hits[0].id, 'h-2')
+
+      await reopened.clear('docs')
+      assert.deepEqual(await reopened.listNamespaces(), [])
+    } finally {
+      await reopened.dispose()
     }
   })
 })

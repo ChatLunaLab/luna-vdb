@@ -2,6 +2,7 @@
 **/*.rs.bk
 bin/
 /pkg/
+/scripts/pkg/
 wasm-pack.log
 
 .yarn

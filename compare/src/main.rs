@@ -124,6 +124,7 @@ fn exact_truth(engine: &Engine, queries: &[Vec<f32>]) -> Vec<HashSet<String>> {
         .map(|query| {
             engine
                 .search_exact(query, K)
+                .expect("exact search")
                 .neighbors
                 .into_iter()
                 .map(|neighbor| neighbor.id)
@@ -146,6 +147,7 @@ fn time_new_search(engine: &Engine, queries: &[Vec<f32>], truth: &[HashSet<Strin
     run_queries(queries, truth, |query| {
         engine
             .search(&query, K)
+            .expect("search")
             .neighbors
             .into_iter()
             .map(|neighbor| neighbor.id)
@@ -215,6 +217,7 @@ fn main() {
         let new_exact = run_queries(&queries, &truth, |query| {
             new_db
                 .search_exact(&query, K)
+                .expect("exact search")
                 .neighbors
                 .into_iter()
                 .map(|neighbor| neighbor.id)
@@ -251,7 +254,8 @@ fn main() {
             Ok(engine) => {
                 engine.len() == size
                     && queries.iter().take(10).all(|q| {
-                        engine.search_exact(q, K).neighbors == new_db.search_exact(q, K).neighbors
+                        engine.search_exact(q, K).expect("imported exact").neighbors
+                            == new_db.search_exact(q, K).expect("new exact").neighbors
                     })
             }
             Err(_) => false,

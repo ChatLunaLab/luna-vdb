@@ -113,6 +113,7 @@ fn main() {
                 .map(|q| {
                     engine
                         .search_exact(q, K)
+                        .expect("exact search")
                         .neighbors
                         .into_iter()
                         .map(|n| n.id)
@@ -120,14 +121,16 @@ fn main() {
                 })
                 .collect();
 
-            let flat = measure(&queries, &truth, |q| engine.search_exact(q, K));
+            let flat = measure(&queries, &truth, |q| {
+                engine.search_exact(q, K).expect("exact search")
+            });
             println!(
                 "   exact scan               {:>9.4} ms   recall {:.3}",
                 ms(flat.latency),
                 flat.recall
             );
 
-            let default = measure(&queries, &truth, |q| engine.search(q, K));
+            let default = measure(&queries, &truth, |q| engine.search(q, K).expect("search"));
             print_row(
                 &format!("default (nprobe {:>3})", engine.nprobe()),
                 &default,
@@ -136,7 +139,7 @@ fn main() {
             println!("   build {:.0} ms, nlist {}", ms(build), engine.nlist());
 
             engine.set_approximate(false);
-            let pruned = measure(&queries, &truth, |q| engine.search(q, K));
+            let pruned = measure(&queries, &truth, |q| engine.search(q, K).expect("search"));
             print_row("exact (pruned)      ", &pruned, flat.latency);
 
             engine.set_approximate(true);
@@ -163,7 +166,7 @@ fn main() {
                 ms(started.elapsed()),
                 pq.has_pq()
             );
-            let pq_default = measure(&queries, &truth, |q| pq.search(q, K));
+            let pq_default = measure(&queries, &truth, |q| pq.search(q, K).expect("pq search"));
             print_row(
                 &format!("pq default (nprobe {:>3})", pq.nprobe()),
                 &pq_default,
@@ -198,7 +201,7 @@ fn sweep(
             break;
         }
         engine.set_nprobe(nprobe);
-        let m = measure(queries, truth, |q| engine.search(q, K));
+        let m = measure(queries, truth, |q| engine.search(q, K).expect("search"));
         // Print each effective configuration once.
         let effective = m.cells.round() as usize;
         if effective == last {

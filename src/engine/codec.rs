@@ -1,68 +1,51 @@
-//! Snapshot format (`LVD2`).
+//! Snapshot format (`LVD2` and streaming `LVD3`), plus legacy gzip/bincode import.
 //!
-//! # Why a new format
+//! # Format evolution
 //!
-//! The previous format was `gzip(bincode(Index))`. Three problems, all of which
-//! show up as user-visible symptoms:
-//!
-//! 1. **Speed.** deflate compresses at 30–60 MB/s and runs on *every* byte of
-//!    a snapshot that is mostly near-random f32 mantissas it cannot compress.
-//!    Serialising a 100 MB index took seconds. We now write a flat binary
-//!    layout and compress with [`crate::engine::lz4`], which runs at several
-//!    hundred MB/s.
-//! 2. **No validation.** bincode reads lengths straight off the wire. A
-//!    truncated or version-mismatched snapshot either produced a wild
-//!    allocation or aborted the module — the "神秘的空指针" that only showed up
-//!    after calling into JS. Every length is now bounds-checked against the
-//!    remaining buffer, and the whole payload carries a CRC-32.
-//! 3. **Layout.** `Vec<Vec<f32>>` round-trips through N allocations. The flat
-//!    arena here is two contiguous memcpys.
-//!
-//! # Compatibility
-//!
-//! [`read`] sniffs the gzip magic (`1f 8b`) and routes to [`read_legacy`],
-//! which understands the old `bincode` layout. Old snapshots therefore keep
-//! loading; new ones are written in `LVD2`.
-//!
-//! # Layout
-//!
-//! ```text
-//! offset  size  field
-//!      0     4  magic "LVD2"
-//!      4     2  format version (u16 LE)
-//!      6     2  flags (bit 0: payload is LZ4-compressed)
-//!      8     4  raw payload length (u32 LE)
-//!     12     4  CRC-32 over bytes 4..12 followed by the stored payload
-//!     16     …  stored payload
-//! ```
-//!
-//! The checksum covers the version, flags and length as well as the payload,
-//! so a flipped bit in the header is caught before the length is used for
-//! anything.
+//! * **v1 (legacy ≤ 0.0.12)**: `gzip(bincode(Index))` — read-only import.
+//! * **v2 (`LVD2`)**: flat binary layout with optional whole-payload LZ4 and
+//!   CRC-32 envelope. Written for exact `f32` engines via single-buffer
+//!   streaming (zero `Snapshot` clone).
+//! * **v3 (`LVD3`)**: streaming section-based format supporting `f32` (with
+//!   optional byte-shuffle + LZ4), `SQ8` (raw codes, skipping LZ4), and
+//!   `RaBitQ4` (raw 1+3 bit dual-plane blocks, skipping LZ4), varint ID
+//!   lengths, CSR cell lengths (eliminating `4N` list indices), zero dead norm
+//!   cache, and zero-copy slice reads on uncompressed payloads.
+
+use std::sync::OnceLock;
 
 use crate::engine::crc32::{crc32, crc32_update};
+use crate::engine::ids::IdMap;
+use crate::engine::index::{
+    CellLists, Engine, IndexOptions, Ivf, RaBitQStorage, Sq8Storage, Storage,
+};
 use crate::engine::lz4;
-use crate::engine::types::{Distance, EngineError, EngineResult};
+use crate::engine::meta::MetaStore;
+use crate::engine::rabitq::{FASTSCAN_BLOCK, RaBitQBlockList, RaBitQMeta};
+use crate::engine::rotate::Rotator;
+use crate::engine::simd;
+use crate::engine::sq8::{Sq8Meta, Sq8Store};
+use crate::engine::types::{Distance, EngineError, EngineResult, Quantization, VectorStore};
 
 /// `LVD2`, little-endian on the wire.
 pub const MAGIC: [u8; 4] = *b"LVD2";
-/// Current format version. Bump on any layout change.
+/// `LVD3`, streaming quantized/CSR snapshot format.
+pub const MAGIC_V3: [u8; 4] = *b"LVD3";
+/// Legacy `LVD2` format version.
 pub const FORMAT_VERSION: u16 = 2;
-/// Fixed header size: magic, version, flags, raw length, payload CRC.
+/// Streaming `LVD3` format version.
+pub const FORMAT_VERSION_V3: u16 = 3;
+/// Fixed header size: magic, version, flags, length, CRC-32.
 pub const HEADER_LEN: usize = 16;
 
 const FLAG_COMPRESSED: u16 = 1 << 0;
+const FLAG_V3_META_LZ4: u16 = 1 << 0;
+const FLAG_V3_F32_SHUFFLE_LZ4: u16 = 1 << 1;
+const FLAG_V3_HAS_PAYLOADS: u16 = 1 << 2;
+const FLAG_V3_PAYLOADS_LZ4: u16 = 1 << 3;
 
-/// Largest payload the format can describe: the length field is a `u32`.
-///
-/// This used to be 8 GiB, which let a 64-bit host write a 4–8 GiB snapshot
-/// whose length silently truncated to 32 bits and could never be read back.
-/// (And written as `8 << 30` in `usize`, it overflowed to zero on wasm32, so
-/// every snapshot there was rejected as "too large".) Writes above this limit
-/// now fail up front.
 const MAX_RAW_LEN: u64 = u32::MAX as u64;
 
-/// The ceiling as a `usize`, saturated to what this target can index.
 fn max_raw_len() -> usize {
     MAX_RAW_LEN.min(usize::MAX as u64) as usize
 }
@@ -72,17 +55,16 @@ fn envelope_crc(header: &[u8], stored: &[u8]) -> u32 {
     crc32_update(crc32(header.get(4..12).unwrap_or(&[])), stored)
 }
 
-/// `true` if `bytes` starts like a snapshot this build can read: `LVD2`, or a
-/// gzip stream from luna-vdb ≤ 0.0.12. A header sniff only — it does not
-/// validate the payload.
+/// `true` if `bytes` starts like a snapshot this build can read: `LVD3`,
+/// `LVD2`, or a gzip stream from luna-vdb ≤ 0.0.12.
 pub fn is_snapshot(bytes: &[u8]) -> bool {
-    bytes.starts_with(&MAGIC) || looks_like_gzip(bytes)
+    bytes.starts_with(&MAGIC_V3) || bytes.starts_with(&MAGIC) || looks_like_gzip(bytes)
 }
 
-/// Format version of `bytes`: the `LVD2` header's version field, `1` for a
-/// legacy gzip snapshot, `0` if unrecognised.
+/// Format version of `bytes`: the `LVD2`/`LVD3` header's version field, `1`
+/// for a legacy gzip snapshot, `0` if unrecognised.
 pub fn snapshot_version(bytes: &[u8]) -> u16 {
-    if bytes.len() >= 6 && bytes.starts_with(&MAGIC) {
+    if bytes.len() >= 6 && (bytes.starts_with(&MAGIC_V3) || bytes.starts_with(&MAGIC)) {
         u16::from_le_bytes([bytes[4], bytes[5]])
     } else if looks_like_gzip(bytes) {
         1
@@ -91,8 +73,8 @@ pub fn snapshot_version(bytes: &[u8]) -> u16 {
     }
 }
 
-/// Everything needed to rebuild an [`crate::engine::Engine`], in a plain
-/// struct so the codec has no dependency on the engine's runtime state.
+/// Everything needed to rebuild an [`crate::engine::Engine`] from a legacy v1/v2
+/// snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub distance: Distance,
@@ -125,12 +107,822 @@ pub struct PqSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Writing
+// Unified Engine load entry point (v1 + v2 + v3)
 // ---------------------------------------------------------------------------
 
-/// Serialise `snapshot`. When `compressed` is set the payload is LZ4-packed;
-/// callers should pick compression for storage and skip it for an in-process
-/// transfer where the copy costs more than it saves.
+/// Restore an [`Engine`] from any supported snapshot format (`LVD3`, `LVD2`, or
+/// legacy gzip/bincode v1).
+pub(crate) fn load_engine(bytes: &[u8], options: IndexOptions) -> EngineResult<Engine> {
+    if bytes.starts_with(&MAGIC_V3) {
+        read_engine_v3(bytes, options)
+    } else {
+        let snapshot = read_without_cache(bytes)?;
+        Engine::from_snapshot(snapshot, options)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Varint & byte-shuffle helpers (used by LVD3)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn write_varint(mut val: u32, out: &mut Vec<u8>) {
+    while val >= 0x80 {
+        out.push((val as u8) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+#[inline]
+fn read_varint(reader: &mut Reader<'_>) -> EngineResult<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let byte = reader.u8()?;
+        let low = (byte & 0x7F) as u32;
+        if shift == 28 && (byte & 0xF0) != 0 {
+            return Err(EngineError::corrupt("varint overflow"));
+        }
+        result |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err(EngineError::corrupt("malformed varint"))
+}
+
+/// Transpose 4-byte lanes of `count` little-endian f32 values so exponent bytes
+/// sit together (giving LZ4 much higher compression on floating-point vectors).
+fn byte_shuffle_f32(values: &[f32]) -> Vec<u8> {
+    let n = values.len();
+    let mut out = vec![0u8; n * 4];
+    for (i, &val) in values.iter().enumerate() {
+        let b = val.to_le_bytes();
+        out[i] = b[0];
+        out[n + i] = b[1];
+        out[2 * n + i] = b[2];
+        out[3 * n + i] = b[3];
+    }
+    out
+}
+
+fn byte_unshuffle_f32(shuffled: &[u8], count: usize) -> EngineResult<Vec<f32>> {
+    let expected = count
+        .checked_mul(4)
+        .ok_or_else(|| EngineError::corrupt("float count overflow"))?;
+    if shuffled.len() != expected {
+        return Err(EngineError::corrupt(format!(
+            "shuffled f32 buffer is {} bytes, expected {expected}",
+            shuffled.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push(f32::from_le_bytes([
+            shuffled[i],
+            shuffled[count + i],
+            shuffled[2 * count + i],
+            shuffled[3 * count + i],
+        ]));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming LVD3 Writer
+// ---------------------------------------------------------------------------
+
+/// Stream an [`Engine`] directly into a single `LVD3` buffer with minimal peak
+/// RAM (~1.1–1.3× output size):
+///
+/// * Low-entropy metadata (varint IDs + CSR cell counts) uses LZ4 when
+///   `compressed == true` and smaller.
+/// * High-entropy quantized planes (`Sq8` / `RaBitQ4`) skip LZ4 completely.
+/// * Exact `f32` vectors use byte-shuffle + LZ4 when `compressed == true` and
+///   smaller, or raw LE bytes otherwise.
+pub(crate) fn write_engine_v3(engine: &Engine, compressed: bool) -> EngineResult<Vec<u8>> {
+    let dim = engine.dim;
+    let count = engine.ids.len();
+    let nlist = engine.ivf.nlist();
+    let quant = engine.quantization();
+
+    let dim_u32 = u32::try_from(dim).map_err(|_| EngineError::new("dimension exceeds u32::MAX"))?;
+    let count_u32 =
+        u32::try_from(count).map_err(|_| EngineError::new("vector count exceeds u32::MAX"))?;
+    let nlist_u32 = u32::try_from(nlist).map_err(|_| EngineError::new("nlist exceeds u32::MAX"))?;
+    let nprobe_u32 =
+        u32::try_from(engine.nprobe).map_err(|_| EngineError::new("nprobe exceeds u32::MAX"))?;
+    let rerank_m_u32 = u32::try_from(engine.rerank_m).unwrap_or(u32::MAX);
+    let patience_u32 = if engine.patience >= u32::MAX as usize {
+        u32::MAX
+    } else {
+        engine.patience as u32
+    };
+
+    // Determine dense serialization order (cell-contiguous when indexed) and
+    // build low-entropy metadata (varint IDs + CSR cell counts).
+    let mut row_order: Vec<u32> = Vec::new();
+    let mut cell_counts: Vec<u32> = Vec::new();
+    let mut meta_raw = Vec::with_capacity(count * 12 + nlist * 2 + 16);
+
+    if nlist == 0 {
+        for (row, id) in engine.ids.entries() {
+            row_order.push(row);
+            write_varint(id.len() as u32, &mut meta_raw);
+            meta_raw.extend_from_slice(id.as_bytes());
+        }
+    } else {
+        cell_counts.reserve(nlist);
+        match &engine.storage {
+            Storage::RaBitQ4(rq) => {
+                row_order.reserve(count);
+                for cell_list in &rq.cells {
+                    let mut live_in_cell = 0u32;
+                    for local in 0..cell_list.len() {
+                        let row = cell_list.row_at(local);
+                        if let Some(id) = engine.ids.id_of(row as usize) {
+                            row_order.push(row);
+                            write_varint(id.len() as u32, &mut meta_raw);
+                            meta_raw.extend_from_slice(id.as_bytes());
+                            live_in_cell += 1;
+                        }
+                    }
+                    cell_counts.push(live_in_cell);
+                }
+            }
+            Storage::F32(_) | Storage::Sq8(_) => {
+                row_order.reserve(count);
+                for cell in 0..nlist {
+                    let mut live_in_cell = 0u32;
+                    engine.ivf.lists.for_each_row(cell, |row| {
+                        if let Some(id) = engine.ids.id_of(row as usize) {
+                            row_order.push(row);
+                            write_varint(id.len() as u32, &mut meta_raw);
+                            meta_raw.extend_from_slice(id.as_bytes());
+                            live_in_cell += 1;
+                        }
+                    });
+                    cell_counts.push(live_in_cell);
+                }
+            }
+        }
+        for &c_len in &cell_counts {
+            write_varint(c_len, &mut meta_raw);
+        }
+    }
+
+    // Selective LZ4 on low-entropy IDs + CSR lengths.
+    let mut flags = 0u16;
+    let meta_raw_len = meta_raw.len();
+    let meta_stored: Vec<u8> = if compressed && meta_raw_len > 32 {
+        let packed = lz4::compress(&meta_raw);
+        if packed.len() < meta_raw_len {
+            flags |= FLAG_V3_META_LZ4;
+            packed
+        } else {
+            meta_raw
+        }
+    } else {
+        meta_raw
+    };
+
+    // Estimate final output capacity to allocate ONE contiguous buffer.
+    let centroids_bytes = engine.ivf.centroids.len() * 4;
+    let vec_est = match &engine.storage {
+        Storage::F32(_) => count.saturating_mul(dim).saturating_mul(4),
+        Storage::Sq8(_) => count.saturating_mul(dim + 12),
+        Storage::RaBitQ4(rq) => {
+            rq.flat.memory_bytes()
+                + rq.cells
+                    .iter()
+                    .map(RaBitQBlockList::memory_bytes)
+                    .sum::<usize>()
+        }
+    };
+    let mut out = Vec::with_capacity(
+        HEADER_LEN + 48 + 8 + meta_stored.len() + centroids_bytes + vec_est + 64,
+    );
+
+    // Reserve 16-byte envelope header (patched in-place at the end).
+    out.resize(HEADER_LEN, 0);
+
+    // Fixed LVD3 body header (44 bytes).
+    out.push(engine.distance.to_u8());
+    out.push(quant.to_storage_u8());
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&dim_u32.to_le_bytes());
+    out.extend_from_slice(&count_u32.to_le_bytes());
+    out.extend_from_slice(&nlist_u32.to_le_bytes());
+    out.extend_from_slice(&nprobe_u32.to_le_bytes());
+    out.extend_from_slice(&rerank_m_u32.to_le_bytes());
+    out.extend_from_slice(&patience_u32.to_le_bytes());
+    out.extend_from_slice(&engine.distance_ratio_alpha.to_le_bytes());
+    out.extend_from_slice(&engine.options.seed.to_le_bytes());
+
+    // Section 1: Metadata (IDs + CSR cell counts).
+    out.extend_from_slice(&(meta_raw_len as u32).to_le_bytes());
+    out.extend_from_slice(&(meta_stored.len() as u32).to_le_bytes());
+    out.extend_from_slice(&meta_stored);
+
+    // Section 2: Centroids (`nlist * dim` f32 LE).
+    write_floats(&engine.ivf.centroids, &mut out);
+
+    // Section 3: Vector payload (quantization-specific).
+    match &engine.storage {
+        Storage::F32(store) => {
+            if compressed && count > 0 && dim > 0 {
+                let mut ordered = Vec::with_capacity(count * dim);
+                for &row in &row_order {
+                    ordered.extend_from_slice(store.row(row as usize));
+                }
+                let shuffled = byte_shuffle_f32(&ordered);
+                let packed = lz4::compress(&shuffled);
+                if packed.len() + 4 < shuffled.len() {
+                    flags |= FLAG_V3_F32_SHUFFLE_LZ4;
+                    out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&packed);
+                } else {
+                    write_floats(&ordered, &mut out);
+                }
+            } else {
+                out.reserve(count.saturating_mul(dim).saturating_mul(4));
+                for &row in &row_order {
+                    write_floats(store.row(row as usize), &mut out);
+                }
+            }
+        }
+        Storage::Sq8(sq8) => {
+            // Skip LZ4 on high-entropy i8 codes.
+            let store = &sq8.store;
+            out.reserve(count.saturating_mul(dim + 12));
+            for &row in &row_order {
+                let codes = store.row_codes(row as usize);
+                // Safe reinterpretation of `&[i8]` as `&[u8]`: identical size/alignment.
+                let bytes: &[u8] = bytemuck::cast_slice(codes);
+                out.extend_from_slice(bytes);
+            }
+            for &row in &row_order {
+                let m = store.row_meta(row as usize);
+                out.extend_from_slice(&m.mid.to_le_bytes());
+                out.extend_from_slice(&m.scale.to_le_bytes());
+                out.extend_from_slice(&m.norm_sq.to_le_bytes());
+            }
+        }
+        Storage::RaBitQ4(rq) => {
+            // Skip LZ4 on high-entropy dual-plane RaBitQ4 codes.
+            let write_block_list = |list: &RaBitQBlockList, out: &mut Vec<u8>| {
+                out.extend_from_slice(list.plane0_slice());
+                out.extend_from_slice(list.plane13_slice());
+                out.reserve(list.len() * 12);
+                for m in list.meta_slice() {
+                    out.extend_from_slice(&m.f_add.to_le_bytes());
+                    out.extend_from_slice(&m.scale_1bit.to_le_bytes());
+                    out.extend_from_slice(&m.scale_4bit.to_le_bytes());
+                }
+            };
+
+            if nlist == 0 {
+                if engine.ids.dead() == 0 {
+                    write_block_list(&rq.flat, &mut out);
+                } else {
+                    let mut next = 0u32;
+                    let compacted = rq.flat.compact_with(|old| {
+                        if engine.ids.is_live(old) {
+                            let assigned = next;
+                            next += 1;
+                            Some(assigned)
+                        } else {
+                            None
+                        }
+                    });
+                    write_block_list(&compacted, &mut out);
+                }
+            } else {
+                let has_dead = engine.ids.dead() > 0;
+                for cell_list in &rq.cells {
+                    if !has_dead {
+                        write_block_list(cell_list, &mut out);
+                    } else {
+                        let mut next = 0u32;
+                        let compacted = cell_list.compact_with(|old| {
+                            if engine.ids.is_live(old) {
+                                let assigned = next;
+                                next += 1;
+                                Some(assigned)
+                            } else {
+                                None
+                            }
+                        });
+                        write_block_list(&compacted, &mut out);
+                    }
+                }
+            }
+        }
+    }
+
+    // Section 4 (optional): Row-aligned TLV metadata payloads (LZ4 compressed).
+    if !engine.meta.is_empty() {
+        flags |= FLAG_V3_HAS_PAYLOADS;
+        let payloads_raw = engine.meta.encode_rows_for_snapshot(&row_order);
+        let payloads_raw_len = payloads_raw.len();
+        let payloads_stored: Vec<u8> = if compressed && payloads_raw_len > 32 {
+            let packed = lz4::compress(&payloads_raw);
+            if packed.len() < payloads_raw_len {
+                flags |= FLAG_V3_PAYLOADS_LZ4;
+                packed
+            } else {
+                payloads_raw
+            }
+        } else {
+            payloads_raw
+        };
+        out.extend_from_slice(&(payloads_raw_len as u32).to_le_bytes());
+        out.extend_from_slice(&(payloads_stored.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payloads_stored);
+    }
+
+    let body_len = out.len() - HEADER_LEN;
+    if body_len > max_raw_len() {
+        return Err(EngineError::new(format!(
+            "snapshot too large to serialise: {body_len} bytes (limit {})",
+            max_raw_len()
+        )));
+    }
+
+    // Patch 16-byte envelope header & CRC-32 in-place.
+    out[0..4].copy_from_slice(&MAGIC_V3);
+    out[4..6].copy_from_slice(&FORMAT_VERSION_V3.to_le_bytes());
+    out[6..8].copy_from_slice(&flags.to_le_bytes());
+    out[8..12].copy_from_slice(&(body_len as u32).to_le_bytes());
+    let crc = envelope_crc(&out[0..12], &out[HEADER_LEN..]);
+    out[12..16].copy_from_slice(&crc.to_le_bytes());
+
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming LVD3 Reader
+// ---------------------------------------------------------------------------
+
+pub(crate) fn read_engine_v3(bytes: &[u8], options: IndexOptions) -> EngineResult<Engine> {
+    let mut reader = Reader::new(bytes);
+
+    let magic = reader.take(4)?;
+    if magic != MAGIC_V3 {
+        return Err(EngineError::corrupt(format!(
+            "bad v3 magic: expected {MAGIC_V3:?}, found {magic:?}"
+        )));
+    }
+
+    let version = reader.u16()?;
+    if version != FORMAT_VERSION_V3 {
+        return Err(EngineError::new(format!(
+            "snapshot format version {version} is not supported by this build (expected {FORMAT_VERSION_V3})"
+        )));
+    }
+
+    let flags = reader.u16()?;
+    let body_len = reader.u32()? as u64;
+    let expected_crc = reader.u32()?;
+
+    if body_len > max_raw_len() as u64 {
+        return Err(EngineError::corrupt(format!(
+            "declared payload of {body_len} bytes exceeds the {} byte limit",
+            max_raw_len()
+        )));
+    }
+
+    // Zero-copy slice borrow of the body!
+    let body = reader.take(reader.remaining())?;
+    if body.len() as u64 != body_len {
+        return Err(EngineError::corrupt(format!(
+            "v3 payload is {} bytes but the header declares {body_len}",
+            body.len()
+        )));
+    }
+
+    let actual_crc = envelope_crc(bytes, body);
+    if actual_crc != expected_crc {
+        return Err(EngineError::corrupt(format!(
+            "checksum mismatch: header says {expected_crc:#010x}, contents give {actual_crc:#010x}"
+        )));
+    }
+
+    let mut r = Reader::new(body);
+    let distance = Distance::from_u8(r.u8()?)
+        .ok_or_else(|| EngineError::corrupt("unknown distance metric code"))?;
+    let quant = Quantization::from_storage_u8(r.u8()?)
+        .ok_or_else(|| EngineError::corrupt("unknown quantization code"))?;
+    let _reserved = r.u16()?;
+    let dim = r.u32()? as usize;
+    let count = r.u32()? as usize;
+    let nlist = r.u32()? as usize;
+    let nprobe = r.u32()? as usize;
+    let rerank_m = r.u32()? as usize;
+    let patience_raw = r.u32()?;
+    let patience = if patience_raw == u32::MAX {
+        usize::MAX
+    } else {
+        patience_raw as usize
+    };
+    let alpha = r.f32()?;
+    let seed = r.u64()?;
+
+    if count > 0 && dim == 0 {
+        return Err(EngineError::corrupt("vectors with zero dimension"));
+    }
+
+    // Section 1: Metadata (IDs + CSR cell counts).
+    let meta_raw_len = r.u32()? as usize;
+    let meta_stored_len = r.u32()? as usize;
+    let meta_stored = r.take(meta_stored_len)?;
+    let meta_owned: Vec<u8>;
+    let meta_slice: &[u8] = if (flags & FLAG_V3_META_LZ4) != 0 {
+        meta_owned = lz4::decompress(meta_stored, meta_raw_len)?;
+        &meta_owned
+    } else {
+        if meta_stored_len != meta_raw_len {
+            return Err(EngineError::corrupt(
+                "uncompressed metadata length mismatch",
+            ));
+        }
+        meta_stored
+    };
+
+    let mut mr = Reader::new(meta_slice);
+    let mut ids = Vec::with_capacity(count.min(mr.remaining()));
+    for _ in 0..count {
+        let len = read_varint(&mut mr)? as usize;
+        let str_bytes = mr.take(len)?;
+        let s = std::str::from_utf8(str_bytes)
+            .map_err(|_| EngineError::corrupt("id is not valid UTF-8"))?;
+        ids.push(s.to_string());
+    }
+
+    let mut cell_counts: Vec<u32> = Vec::with_capacity(nlist.min(mr.remaining()));
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(nlist.min(mr.remaining()));
+    if nlist > 0 {
+        let mut cursor = 0u64;
+        for _ in 0..nlist {
+            let c_len = read_varint(&mut mr)?;
+            ranges.push((cursor as u32, c_len));
+            cell_counts.push(c_len);
+            cursor = cursor
+                .checked_add(c_len as u64)
+                .ok_or_else(|| EngineError::corrupt("CSR cell count overflow"))?;
+        }
+        if cursor != count as u64 {
+            return Err(EngineError::corrupt(format!(
+                "CSR cell counts sum to {cursor}, expected {count}"
+            )));
+        }
+    }
+
+    let id_map = IdMap::from_ids(ids);
+
+    // Section 2: Centroids.
+    let centroid_floats = (nlist as u64)
+        .checked_mul(dim as u64)
+        .ok_or_else(|| EngineError::corrupt("centroid count overflow"))?;
+    if centroid_floats > MAX_RAW_LEN / 4 {
+        return Err(EngineError::corrupt("centroid count exceeds limit"));
+    }
+    let centroids = r.floats(centroid_floats as usize)?;
+    if centroids.iter().any(|v| !v.is_finite()) {
+        return Err(EngineError::corrupt("centroids contain NaN or infinity"));
+    }
+
+    // Section 3: Vector payload.
+    let storage = match quant {
+        Quantization::None | Quantization::Auto => {
+            let elements = (count as u64)
+                .checked_mul(dim as u64)
+                .ok_or_else(|| EngineError::corrupt("count × dim overflow"))?;
+            if elements > MAX_RAW_LEN / 4 {
+                return Err(EngineError::corrupt("vector count × dim exceeds limit"));
+            }
+            let elements = elements as usize;
+            let data = if (flags & FLAG_V3_F32_SHUFFLE_LZ4) != 0 {
+                let packed_len = r.u32()? as usize;
+                let packed = r.take(packed_len)?;
+                let raw_bytes = elements
+                    .checked_mul(4)
+                    .ok_or_else(|| EngineError::corrupt("f32 byte length overflow"))?;
+                let shuffled = lz4::decompress(packed, raw_bytes)?;
+                byte_unshuffle_f32(&shuffled, elements)?
+            } else {
+                r.floats(elements)?
+            };
+            if data.iter().any(|v| !v.is_finite()) {
+                return Err(EngineError::corrupt("vector data contains NaN or infinity"));
+            }
+            Storage::F32(VectorStore::from_flat(dim, data))
+        }
+        Quantization::Sq8 => {
+            let code_len = (count as u64)
+                .checked_mul(dim as u64)
+                .ok_or_else(|| EngineError::corrupt("sq8 code size overflow"))?;
+            if code_len > max_raw_len() as u64 {
+                return Err(EngineError::corrupt("sq8 code size exceeds limit"));
+            }
+            let code_bytes = r.take(code_len as usize)?;
+            let codes: Vec<i8> = bytemuck::cast_slice(code_bytes).to_vec();
+
+            let mut meta = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mid = r.f32()?;
+                let scale = r.f32()?;
+                let norm_sq = r.f32()?;
+                if !mid.is_finite() || !scale.is_finite() || !norm_sq.is_finite() {
+                    return Err(EngineError::corrupt(
+                        "sq8 metadata contains NaN or infinity",
+                    ));
+                }
+                meta.push(Sq8Meta {
+                    mid,
+                    scale,
+                    norm_sq,
+                });
+            }
+            Storage::Sq8(Sq8Storage::from_store(
+                dim,
+                seed,
+                Sq8Store::from_raw(dim, codes, meta),
+            ))
+        }
+        Quantization::RaBitQ4 => {
+            let groups = dim.div_ceil(4);
+            let low3_per_vec = dim.div_ceil(8) * 3;
+            let read_block_list =
+                |r: &mut Reader<'_>, len: usize, base_row: u32| -> EngineResult<RaBitQBlockList> {
+                    let blocks = len.div_ceil(FASTSCAN_BLOCK);
+                    let plane0_len = blocks
+                        .checked_mul(groups)
+                        .and_then(|v| v.checked_mul(16))
+                        .ok_or_else(|| EngineError::corrupt("rabitq plane0 size overflow"))?;
+                    let plane13_len = len
+                        .checked_mul(low3_per_vec)
+                        .ok_or_else(|| EngineError::corrupt("rabitq plane13 size overflow"))?;
+
+                    let plane0 = r.take(plane0_len)?.to_vec();
+                    let plane13 = r.take(plane13_len)?.to_vec();
+                    let mut meta = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let f_add = r.f32()?;
+                        let scale_1bit = r.f32()?;
+                        let scale_4bit = r.f32()?;
+                        if !f_add.is_finite() || !scale_1bit.is_finite() || !scale_4bit.is_finite()
+                        {
+                            return Err(EngineError::corrupt(
+                                "rabitq metadata contains NaN or infinity",
+                            ));
+                        }
+                        meta.push(RaBitQMeta {
+                            f_add,
+                            scale_1bit,
+                            scale_4bit,
+                        });
+                    }
+                    Ok(RaBitQBlockList::from_raw(
+                        dim, len, base_row, plane0, plane13, meta,
+                    ))
+                };
+
+            let rotator = Rotator::new(dim, seed);
+            if nlist == 0 {
+                let flat = read_block_list(&mut r, count, 0)?;
+                Storage::RaBitQ4(RaBitQStorage {
+                    rotator,
+                    rot_centroids: Vec::new(),
+                    flat,
+                    cells: Vec::new(),
+                    slots: count,
+                })
+            } else {
+                let mut cells = Vec::with_capacity(nlist);
+                for (cell, &c_len) in cell_counts.iter().enumerate() {
+                    let base_row = ranges[cell].0;
+                    cells.push(read_block_list(&mut r, c_len as usize, base_row)?);
+                }
+                Storage::RaBitQ4(RaBitQStorage {
+                    rotator,
+                    rot_centroids: Vec::new(),
+                    flat: RaBitQBlockList::new(dim),
+                    cells,
+                    slots: count,
+                })
+            }
+        }
+    };
+
+    // Section 4 (optional): Row-aligned TLV metadata payloads.
+    let meta = if (flags & FLAG_V3_HAS_PAYLOADS) != 0 {
+        let payloads_raw_len = r.u32()? as usize;
+        let payloads_stored_len = r.u32()? as usize;
+        let payloads_stored = r.take(payloads_stored_len)?;
+        let payloads_owned: Vec<u8>;
+        let payloads_slice: &[u8] = if (flags & FLAG_V3_PAYLOADS_LZ4) != 0 {
+            payloads_owned = lz4::decompress(payloads_stored, payloads_raw_len)?;
+            &payloads_owned
+        } else {
+            if payloads_stored_len != payloads_raw_len {
+                return Err(EngineError::corrupt(
+                    "uncompressed payload metadata length mismatch",
+                ));
+            }
+            payloads_stored
+        };
+        MetaStore::decode_rows_from_snapshot(payloads_slice, count)?
+    } else {
+        MetaStore::with_slots(count)
+    };
+
+    let ivf = if nlist > 0 {
+        Ivf {
+            centroids,
+            sq8_centroids: Sq8Store::default(),
+            lists: CellLists::from_ranges(ranges),
+            radii: OnceLock::new(),
+        }
+    } else {
+        Ivf::default()
+    };
+
+    Ok(Engine::from_v3_parts(
+        options, distance, dim, id_map, meta, storage, ivf, nprobe, rerank_m, alpha, patience, seed,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Streaming LVD2 Writer (zero Snapshot clone for F32 Engine)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn write_engine_v2(engine: &Engine, compressed: bool) -> EngineResult<Vec<u8>> {
+    let Storage::F32(ref store) = engine.storage else {
+        return write(&engine.to_snapshot(), compressed);
+    };
+
+    let dim = engine.dim;
+    let count = engine.ids.len();
+    let nlist = engine.ivf.nlist();
+
+    // Estimate payload bytes accurately for single allocation.
+    let id_bytes: usize = engine.ids.entries().map(|(_, id)| id.len() + 4).sum();
+    let list_bytes = nlist * 4 + count * 4;
+    let pq_bytes = if engine.pq.is_empty() {
+        5
+    } else {
+        1 + 12 + engine.pq.codebooks.len() * 4 + 4 + count * engine.pq.m
+    };
+    let payload_est = 10
+        + count * dim * 4
+        + count * 4
+        + id_bytes
+        + 8
+        + engine.ivf.centroids.len() * 4
+        + list_bytes
+        + pq_bytes;
+
+    let write_body = |out: &mut Vec<u8>| {
+        out.push(engine.distance.to_u8());
+        out.push(0);
+        out.extend_from_slice(&(dim as u32).to_le_bytes());
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+
+        // Live f32 vectors directly from VectorStore.
+        out.reserve(count * dim * 4);
+        for (row, _) in engine.ids.entries() {
+            write_floats(store.row(row as usize), out);
+        }
+
+        // Cached squared norms (computed on the fly, zero Vec<f32> allocation).
+        out.reserve(count * 4);
+        for (row, _) in engine.ids.entries() {
+            let norm = simd::norm_sq(store.row(row as usize));
+            out.extend_from_slice(&norm.to_le_bytes());
+        }
+
+        // Live IDs directly from IdMap.
+        for (_, id) in engine.ids.entries() {
+            out.extend_from_slice(&(id.len() as u32).to_le_bytes());
+            out.extend_from_slice(id.as_bytes());
+        }
+
+        out.extend_from_slice(&(nlist as u32).to_le_bytes());
+        out.extend_from_slice(&(engine.nprobe as u32).to_le_bytes());
+        write_floats(&engine.ivf.centroids, out);
+
+        // Lists: fast path when no tombstones exist (identity mapping!).
+        if engine.ids.dead() == 0 {
+            for cell in 0..nlist {
+                let len = engine.ivf.lists.cell_len(cell);
+                out.extend_from_slice(&(len as u32).to_le_bytes());
+                engine.ivf.lists.for_each_row(cell, |row| {
+                    out.extend_from_slice(&row.to_le_bytes());
+                });
+            }
+        } else {
+            let mut remap: Vec<Option<u32>> = vec![None; store.rows()];
+            for (dense, (row, _)) in engine.ids.entries().enumerate() {
+                if let Some(slot) = remap.get_mut(row as usize) {
+                    *slot = Some(dense as u32);
+                }
+            }
+            for cell in 0..nlist {
+                let len_pos = out.len();
+                out.extend_from_slice(&0u32.to_le_bytes());
+                let mut written = 0u32;
+                engine.ivf.lists.for_each_row(cell, |row| {
+                    if let Some(mapped) = remap.get(row as usize).copied().flatten() {
+                        out.extend_from_slice(&mapped.to_le_bytes());
+                        written += 1;
+                    }
+                });
+                out[len_pos..len_pos + 4].copy_from_slice(&written.to_le_bytes());
+            }
+        }
+
+        if engine.pq.is_empty() {
+            out.push(0);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            out.push(1);
+            out.extend_from_slice(&(engine.pq.m as u32).to_le_bytes());
+            out.extend_from_slice(&(engine.pq.ksub as u32).to_le_bytes());
+            out.extend_from_slice(&(engine.pq.subvector_dim as u32).to_le_bytes());
+            write_floats(&engine.pq.codebooks, out);
+            let code_len = count * engine.pq.m;
+            out.extend_from_slice(&(code_len as u32).to_le_bytes());
+            for (row, _) in engine.ids.entries() {
+                let start = row as usize * engine.pq.m;
+                if let Some(slice) = engine.codes.get(start..start + engine.pq.m) {
+                    out.extend_from_slice(slice);
+                } else {
+                    out.resize(out.len() + engine.pq.m, 0);
+                }
+            }
+        }
+    };
+
+    if !compressed {
+        // True single-buffer streaming write!
+        let mut out = Vec::with_capacity(HEADER_LEN + payload_est);
+        out.resize(HEADER_LEN, 0);
+        write_body(&mut out);
+
+        let raw_len = out.len() - HEADER_LEN;
+        if raw_len > max_raw_len() {
+            return Err(EngineError::new(format!(
+                "snapshot too large to serialise: {raw_len} bytes (limit {})",
+                max_raw_len()
+            )));
+        }
+
+        out[0..4].copy_from_slice(&MAGIC);
+        out[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out[6..8].copy_from_slice(&0u16.to_le_bytes());
+        out[8..12].copy_from_slice(&(raw_len as u32).to_le_bytes());
+        let crc = envelope_crc(&out[0..12], &out[HEADER_LEN..]);
+        out[12..16].copy_from_slice(&crc.to_le_bytes());
+        return Ok(out);
+    }
+
+    let mut payload = Vec::with_capacity(payload_est);
+    write_body(&mut payload);
+
+    let raw_len = payload.len();
+    if raw_len > max_raw_len() {
+        return Err(EngineError::new(format!(
+            "snapshot too large to serialise: {raw_len} bytes (limit {})",
+            max_raw_len()
+        )));
+    }
+
+    let packed = lz4::compress(&payload);
+    let (flags, stored) = if packed.len() < raw_len {
+        (FLAG_COMPRESSED, packed)
+    } else {
+        (0, payload)
+    };
+
+    let mut out = Vec::with_capacity(HEADER_LEN + stored.len());
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+    let crc = envelope_crc(&out, &stored);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&stored);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Public LVD2 Snapshot Writer
+// ---------------------------------------------------------------------------
+
+/// Serialise a legacy `LVD2` [`Snapshot`].
 pub fn write(snapshot: &Snapshot, compressed: bool) -> EngineResult<Vec<u8>> {
     let mut payload = Vec::with_capacity(estimate_payload_len(snapshot));
     write_payload(snapshot, &mut payload);
@@ -145,8 +937,6 @@ pub fn write(snapshot: &Snapshot, compressed: bool) -> EngineResult<Vec<u8>> {
 
     let (flags, stored): (u16, Vec<u8>) = if compressed {
         let packed = lz4::compress(&payload);
-        // Compressing already-compressed or tiny payloads can grow them. Keep
-        // whichever is smaller so the flag never costs the caller bytes.
         if packed.len() < raw_len {
             (FLAG_COMPRESSED, packed)
         } else {
@@ -170,12 +960,25 @@ pub fn write(snapshot: &Snapshot, compressed: bool) -> EngineResult<Vec<u8>> {
 
 fn write_payload(snapshot: &Snapshot, out: &mut Vec<u8>) {
     out.push(snapshot.distance.to_u8());
-    out.push(0); // padding, keeps the u32s that follow naturally aligned
+    out.push(0);
     out.extend_from_slice(&snapshot.dim.to_le_bytes());
     out.extend_from_slice(&snapshot.count.to_le_bytes());
 
     write_floats(&snapshot.data, out);
-    write_floats(&snapshot.cache, out);
+    let count = snapshot.count as usize;
+    if snapshot.cache.len() == count {
+        write_floats(&snapshot.cache, out);
+    } else {
+        let dim = snapshot.dim as usize;
+        out.reserve(count * 4);
+        for row in 0..count {
+            let norm = snapshot
+                .data
+                .get(row * dim..row * dim + dim)
+                .map_or(0.0, crate::engine::simd::norm_sq);
+            out.extend_from_slice(&norm.to_le_bytes());
+        }
+    }
 
     for id in &snapshot.ids {
         out.extend_from_slice(&(id.len() as u32).to_le_bytes());
@@ -210,14 +1013,9 @@ fn write_payload(snapshot: &Snapshot, out: &mut Vec<u8>) {
     }
 }
 
-/// Bulk little-endian f32 write.
-///
-/// Reserves once and fills, rather than pushing per element — on a 100 MB index
-/// that is the difference between ~30 ms and ~400 ms.
 #[inline]
 fn write_floats(values: &[f32], out: &mut Vec<u8>) {
     out.reserve(values.len() * 4);
-
     for &value in values {
         out.extend_from_slice(&value.to_le_bytes());
     }
@@ -225,7 +1023,7 @@ fn write_floats(values: &[f32], out: &mut Vec<u8>) {
 
 fn estimate_payload_len(snapshot: &Snapshot) -> usize {
     let floats = snapshot.data.len()
-        + snapshot.cache.len()
+        + snapshot.count as usize
         + snapshot.centroids.len()
         + snapshot.pq.as_ref().map_or(0, |pq| pq.codebooks.len());
 
@@ -236,12 +1034,9 @@ fn estimate_payload_len(snapshot: &Snapshot) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Reading
+// Reading (LVD2 + Legacy)
 // ---------------------------------------------------------------------------
 
-/// Bounds-checked cursor. Every read verifies length first and returns
-/// [`EngineError`] rather than panicking, which is what keeps a malformed
-/// snapshot from poisoning the wasm instance.
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -285,42 +1080,48 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    /// Read `count` f32s. Rejects the read before allocating when the buffer
-    /// cannot possibly hold them.
+    fn u64(&mut self) -> EngineResult<u64> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn f32(&mut self) -> EngineResult<f32> {
+        let bytes = self.take(4)?;
+        Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
     fn floats(&mut self, count: usize) -> EngineResult<Vec<f32>> {
         let bytes = count
             .checked_mul(4)
             .ok_or_else(|| EngineError::corrupt("float count overflow"))?;
 
         let slice = self.take(bytes)?;
-
-        // Read through a chunked loop rather than a cast. The payload is packed
-        // with ids and length prefixes in between, so the float runs are not
-        // guaranteed 4-byte aligned; a `slice as &[f32]` cast would be UB on an
-        // unaligned buffer. `chunks_exact(4)` plus `from_le_bytes` is alignment
-        // agnostic, compiles to a plain load, and is endian-explicit so a
-        // snapshot written on a big-endian host still reads correctly.
         let mut out = Vec::with_capacity(count);
-        let mut chunks = slice.chunks_exact(4);
-
-        for chunk in &mut chunks {
+        for chunk in slice.chunks_exact(4) {
             out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
-
         Ok(out)
     }
 
     fn string(&mut self) -> EngineResult<String> {
         let len = self.u32()? as usize;
         let bytes = self.take(len)?;
-        // Ids are arbitrary user strings but must be valid UTF-8; a bad one is
-        // a corrupt file, not a panic.
         String::from_utf8(bytes.to_vec()).map_err(|_| EngineError::corrupt("id is not valid UTF-8"))
     }
 }
 
-/// Parse a snapshot in the current (`LVD2`) format.
+/// Parse a snapshot in the `LVD2` (or legacy gzip) format.
 pub fn read(bytes: &[u8]) -> EngineResult<Snapshot> {
+    read_inner(bytes, true)
+}
+
+pub(crate) fn read_without_cache(bytes: &[u8]) -> EngineResult<Snapshot> {
+    read_inner(bytes, false)
+}
+
+fn read_inner(bytes: &[u8], keep_cache: bool) -> EngineResult<Snapshot> {
     let mut reader = Reader::new(bytes);
 
     let magic = reader.take(4)?;
@@ -344,7 +1145,6 @@ pub fn read(bytes: &[u8]) -> EngineResult<Snapshot> {
     let raw_len = reader.u32()? as u64;
     let expected_crc = reader.u32()?;
 
-    // Compared as `u64` so the check means the same thing on every target.
     if raw_len > max_raw_len() as u64 {
         return Err(EngineError::corrupt(format!(
             "declared payload of {raw_len} bytes exceeds the {} byte limit",
@@ -355,10 +1155,6 @@ pub fn read(bytes: &[u8]) -> EngineResult<Snapshot> {
 
     let stored = reader.take(reader.remaining())?;
 
-    // Verify the checksum *before* using anything the header says: it turns
-    // "random garbage that happens to have plausible lengths" into one clear
-    // error, and it covers the length field, so a corrupted length never
-    // reaches an allocation.
     let actual_crc = envelope_crc(bytes, stored);
     if actual_crc != expected_crc {
         return Err(EngineError::corrupt(format!(
@@ -366,8 +1162,10 @@ pub fn read(bytes: &[u8]) -> EngineResult<Snapshot> {
         )));
     }
 
-    let payload = if flags & FLAG_COMPRESSED != 0 {
-        lz4::decompress(stored, raw_len)?
+    let decompressed: Vec<u8>;
+    let payload: &[u8] = if flags & FLAG_COMPRESSED != 0 {
+        decompressed = lz4::decompress(stored, raw_len)?;
+        &decompressed
     } else {
         if stored.len() != raw_len {
             return Err(EngineError::corrupt(format!(
@@ -375,13 +1173,14 @@ pub fn read(bytes: &[u8]) -> EngineResult<Snapshot> {
                 stored.len()
             )));
         }
-        stored.to_vec()
+        // Zero-copy slice borrow when uncompressed!
+        stored
     };
 
-    read_payload(&payload)
+    read_payload(payload, keep_cache)
 }
 
-fn read_payload(payload: &[u8]) -> EngineResult<Snapshot> {
+fn read_payload(payload: &[u8], keep_cache: bool) -> EngineResult<Snapshot> {
     let mut reader = Reader::new(payload);
 
     let distance = Distance::from_u8(reader.u8()?)
@@ -390,11 +1189,6 @@ fn read_payload(payload: &[u8]) -> EngineResult<Snapshot> {
     let dim = reader.u32()?;
     let count = reader.u32()?;
 
-    // Guard every `count × dim` product before it reaches an allocation.
-    //
-    // Multiplied in `u64` rather than `usize`: two `u32` fields can produce a
-    // product that overflows a 32-bit `usize`, and the *wrapped* value would be
-    // small enough to slip past the check below and then index out of bounds.
     let elements = (count as u64)
         .checked_mul(dim as u64)
         .ok_or_else(|| EngineError::corrupt("count × dim overflow"))?;
@@ -407,11 +1201,16 @@ fn read_payload(payload: &[u8]) -> EngineResult<Snapshot> {
     let elements = elements as usize;
 
     let data = reader.floats(elements)?;
-    let cache = reader.floats(count as usize)?;
+    let cache = if keep_cache {
+        reader.floats(count as usize)?
+    } else {
+        let skip = (count as usize)
+            .checked_mul(4)
+            .ok_or_else(|| EngineError::corrupt("cache count overflow"))?;
+        let _ = reader.take(skip)?;
+        Vec::new()
+    };
 
-    // Every id costs at least its 4-byte length prefix, so the remaining
-    // bytes bound how many there can be — reserve no more than that, whatever
-    // `count` claims.
     let mut ids = Vec::with_capacity((count as usize).min(reader.remaining() / 4));
     for _ in 0..count {
         ids.push(reader.string()?);
@@ -420,19 +1219,12 @@ fn read_payload(payload: &[u8]) -> EngineResult<Snapshot> {
     let nlist = reader.u32()?;
     let nprobe = reader.u32()?;
 
-    // No `nlist <= count` check: deletions shrink the corpus without shrinking
-    // the cell count, so the engine legitimately writes more cells than rows,
-    // and rejecting that made such snapshots unloadable. Every list entry is
-    // checked against `count` below instead.
-
     let centroids = reader.floats(
         (nlist as usize)
             .checked_mul(dim as usize)
             .ok_or_else(|| EngineError::corrupt("centroid count overflow"))?,
     )?;
 
-    // Each list costs at least a 4-byte length, so bound the reservation by
-    // the remaining bytes — `nlist` alone is attacker-controlled.
     let mut lists = Vec::with_capacity((nlist as usize).min(reader.remaining() / 4));
     for _ in 0..nlist {
         let len = reader.u32()? as usize;
@@ -466,8 +1258,6 @@ fn read_payload(payload: &[u8]) -> EngineResult<Snapshot> {
                 "PQ subquantizer count exceeds the dimension",
             ));
         }
-        // A code is one byte, so a codebook has at most 256 entries; and a
-        // zero-width subvector cannot encode anything.
         if !(1..=256).contains(&ksub) || subvector_dim == 0 {
             return Err(EngineError::corrupt(format!(
                 "PQ shape ksub={ksub} subvector_dim={subvector_dim} is invalid"
@@ -524,7 +1314,6 @@ fn read_payload(payload: &[u8]) -> EngineResult<Snapshot> {
     })
 }
 
-/// The gzip magic. Used to detect snapshots written by luna-vdb ≤ 0.0.12.
 fn looks_like_gzip(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
@@ -533,30 +1322,11 @@ fn looks_like_gzip(bytes: &[u8]) -> bool {
 // Legacy (≤ 0.0.12) import
 // ---------------------------------------------------------------------------
 
-/// Mirrors the pre-`LVD2` `Index` layout so `bincode` can consume it.
-///
-/// `bincode` is not self-describing: it serialises structs as a bare field
-/// sequence and enums as their variant index. So the field order, field types
-/// and variant order below must match the old definitions *exactly*, and the
-/// `#[serde(rename)]` attributes the old code carried are irrelevant here
-/// (they only affect human-readable formats). This is why the structs are
-/// duplicated rather than derived from the current types.
-///
-/// `dead_code` is allowed deliberately. Several of these fields exist only so
-/// the decoder consumes the right number of bytes for their type — the
-/// PQ codebooks, `hash`, `coarse_assignments` and friends are translated into
-/// the new layout only in part, or re-derived from `embeddings` instead. They
-/// look unused to the compiler and are load-bearing for the byte offsets; a
-/// well-meaning cleanup that drops one silently corrupts every import from an
-/// older snapshot.
 #[allow(dead_code)]
 mod legacy {
     use serde::Deserialize;
     use std::collections::HashMap;
 
-    /// Variant order must match the old `Distance` enum: Euclidean, Cosine,
-    /// DotProduct — the same as the current one, which is why the discriminants
-    /// line up and no translation table is needed.
     #[derive(Debug, Deserialize)]
     pub enum LegacyDistance {
         Euclidean,
@@ -578,7 +1348,6 @@ mod legacy {
         pub codebooks: Vec<Vec<Vec<f32>>>,
     }
 
-    /// Current-shape legacy index (v0.0.10 … 0.0.12, i.e. after IVF-PQ landed).
     #[derive(Debug, Deserialize)]
     pub struct LegacyIndex {
         pub embeddings: Vec<LegacyVectorData>,
@@ -595,7 +1364,6 @@ mod legacy {
         pub codes: Vec<Vec<u8>>,
     }
 
-    /// Pre-IVF shape (v0.0.9 and earlier, KD-tree era).
     #[derive(Debug, Deserialize)]
     pub struct LegacyIndexPreIvf {
         pub embeddings: Vec<LegacyVectorData>,
@@ -606,12 +1374,6 @@ mod legacy {
     }
 }
 
-/// Read a snapshot written by luna-vdb ≤ 0.0.12 (gzip + bincode).
-///
-/// The IVF structures are dropped on purpose: they were trained with the old
-/// modulo seeding, and carrying them over would preserve exactly the bad
-/// clusters [`crate::engine::kmeans`] exists to fix. The vectors and ids are
-/// what matter; the index is retrained on load.
 pub fn read_legacy(bytes: &[u8]) -> EngineResult<Snapshot> {
     let raw = inflate_capped(bytes, LEGACY_LIMIT)?;
 
@@ -638,15 +1400,8 @@ pub fn read_legacy(bytes: &[u8]) -> EngineResult<Snapshot> {
     ))
 }
 
-/// Inflate at most this much from a legacy snapshot.
 const LEGACY_LIMIT: u64 = 1 << 30;
 
-/// Gunzip `bytes`, refusing output beyond `limit`.
-///
-/// A gzip stream can expand by ~1000x, so an unbounded `read_to_end` is a
-/// memory bomb. The cap also keeps the buffer's doubling growth inside a
-/// 32-bit address space, where `read_to_end` reports an allocation failure as
-/// an error rather than panicking.
 fn inflate_capped(bytes: &[u8], limit: u64) -> EngineResult<Vec<u8>> {
     use std::io::Read;
 
@@ -672,14 +1427,6 @@ fn legacy_distance(distance: &legacy::LegacyDistance) -> Distance {
     }
 }
 
-/// Flatten the legacy per-vector layout.
-///
-/// The IVF structures are dropped on purpose: they were trained with the old
-/// modulo seeding, and the engine retrains on load. The `dimension` field is
-/// checked against the vectors themselves rather than trusted — it used to go
-/// straight into `Vec::with_capacity(count * dimension)`, so a single corrupt
-/// field could request terabytes, or wrap on wasm32 and slip past the length
-/// check that follows.
 fn convert_legacy(
     embeddings: Vec<legacy::LegacyVectorData>,
     ids: Vec<String>,
@@ -705,8 +1452,6 @@ fn convert_legacy(
     let count_u32 = u32::try_from(count)
         .map_err(|_| EngineError::corrupt("legacy vector count does not fit in 32 bits"))?;
 
-    // Every vector has been checked to hold `dimension` floats, so this is the
-    // size of data actually present, not a number read off the wire.
     let total: usize = embeddings.iter().map(|e| e.vector.len()).sum();
     let mut data = Vec::with_capacity(total);
     let mut cache = Vec::with_capacity(count);
@@ -802,22 +1547,15 @@ mod tests {
     fn detects_corruption() {
         let bytes = write(&sample(), true).expect("write");
 
-        // Flip a byte in the payload — the CRC must catch it.
         let mut corrupted = bytes.clone();
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;
-        assert!(
-            read(&corrupted).is_err(),
-            "CRC did not catch a flipped byte"
-        );
+        assert!(read(&corrupted).is_err());
 
-        // Truncate — must be an error, never a panic or a huge allocation.
         for cut in [0usize, 1, 7, 15, 17, bytes.len() / 2] {
-            let result = read(&bytes[..cut]);
-            assert!(result.is_err(), "truncation to {cut} should fail");
+            assert!(read(&bytes[..cut]).is_err());
         }
 
-        // Garbage that is not a snapshot at all.
         assert!(read(b"not a snapshot at all, definitely").is_err());
         assert!(read(&[]).is_err());
     }
@@ -828,11 +1566,9 @@ mod tests {
         bytes[4] = 99;
         bytes[5] = 0;
         let error = read(&bytes).expect_err("version check");
-        assert!(error.message.contains("not supported"), "{}", error.message);
+        assert!(error.message.contains("not supported"));
     }
 
-    /// Assemble a header around `stored` with a *valid* checksum, so a test
-    /// exercises the length handling rather than being stopped by the CRC.
     fn envelope(flags: u16, raw_len: u32, stored: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
@@ -847,15 +1583,12 @@ mod tests {
 
     #[test]
     fn rejects_implausible_lengths() {
-        // REGRESSION: this test used to build its header with `4u32 << 30`,
-        // which is 0, and an all-zero CRC, so it passed on the checksum and
-        // never reached the length handling it was named for.
         for stored in [&[][..], &[0x10, b'x'][..], &[0u8; 16][..]] {
             for raw_len in [u32::MAX, 1 << 31, 1 << 30] {
                 let bytes = envelope(FLAG_COMPRESSED, raw_len, stored);
-                assert!(read(&bytes).is_err(), "raw_len {raw_len}");
+                assert!(read(&bytes).is_err());
                 let bytes = envelope(0, raw_len, stored);
-                assert!(read(&bytes).is_err(), "raw_len {raw_len}");
+                assert!(read(&bytes).is_err());
             }
         }
     }
@@ -866,23 +1599,20 @@ mod tests {
         for offset in 4..16 {
             let mut bad = good.clone();
             bad[offset] ^= 0x01;
-            assert!(read(&bad).is_err(), "flip at header byte {offset}");
+            assert!(read(&bad).is_err());
         }
     }
 
     #[test]
     fn hostile_counts_do_not_allocate() {
-        // count = 0 with nlist = u32::MAX: the list reservation used to be
-        // `nlist` long, which is a capacity-overflow trap on wasm32.
         let mut payload = vec![0u8, 0];
-        payload.extend_from_slice(&0u32.to_le_bytes()); // dim
-        payload.extend_from_slice(&0u32.to_le_bytes()); // count
-        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // nlist
-        payload.extend_from_slice(&0u32.to_le_bytes()); // nprobe
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
         let bytes = envelope(0, payload.len() as u32, &payload);
         assert!(read(&bytes).is_err());
 
-        // A PQ block claiming a 2^32-entry codebook of zero-width vectors.
         let mut snapshot = sample_with_pq();
         snapshot.pq = Some(PqSnapshot {
             m: 1,
@@ -897,8 +1627,6 @@ mod tests {
 
     #[test]
     fn more_cells_than_rows_round_trips() {
-        // REGRESSION: deletions leave `nlist` above the row count, and the
-        // reader used to reject exactly the snapshots the engine wrote then.
         let snapshot = Snapshot {
             nlist: 4,
             centroids: vec![0.0; 12],
@@ -921,11 +1649,67 @@ mod tests {
         assert_eq!(snapshot_version(&[]), 0);
     }
 
-    // -- legacy import ----------------------------------------------------
+    #[test]
+    fn lvd3_round_trips_all_quantization_modes() {
+        let dim = 64usize;
+        let count = 400usize;
+        let mut s = 0x1234_5678u64;
+        let data: Vec<Vec<f32>> = (0..count)
+            .map(|_| {
+                (0..dim)
+                    .map(|_| {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+                    })
+                    .collect()
+            })
+            .collect();
+        let ids: Vec<String> = (0..count).map(|i| format!("doc-{i}")).collect();
 
-    /// The pre-0.1 types, as they were serialised. Field order and types are
-    /// copied from commit `ca10590` (`src/engine/types.rs`); bincode encodes
-    /// structs as bare field sequences, so this is the wire format.
+        for quant in [Quantization::None, Quantization::Sq8, Quantization::RaBitQ4] {
+            let engine = Engine::build(
+                &data,
+                &ids,
+                IndexOptions {
+                    distance: Distance::Cosine,
+                    ivf_threshold: 128,
+                    quantization: quant,
+                    ..Default::default()
+                },
+            )
+            .expect("build");
+
+            for compressed in [false, true] {
+                let bytes = engine.serialize_v3(compressed).expect("serialize_v3");
+                assert!(is_snapshot(&bytes));
+                assert_eq!(snapshot_version(&bytes), 3);
+
+                let restored = load_engine(&bytes, IndexOptions::default()).expect("load v3");
+                assert_eq!(restored.len(), engine.len());
+                assert_eq!(restored.dim(), engine.dim());
+                assert_eq!(restored.distance(), engine.distance());
+                assert_eq!(restored.quantization(), engine.quantization());
+
+                for q_idx in [0usize, 17, 250, 399] {
+                    assert_eq!(
+                        engine.search(&data[q_idx], 10).expect("search").neighbors,
+                        restored.search(&data[q_idx], 10).expect("search").neighbors,
+                        "quant={quant:?} compressed={compressed} q={q_idx}"
+                    );
+                }
+
+                // Corruption detection on LVD3.
+                let mut flipped = bytes.clone();
+                let mid = flipped.len() / 2;
+                flipped[mid] ^= 0xFF;
+                assert!(load_engine(&flipped, IndexOptions::default()).is_err());
+                assert!(load_engine(&bytes[..bytes.len() - 1], IndexOptions::default()).is_err());
+            }
+        }
+    }
+
     mod old {
         use serde::Serialize;
         use std::collections::HashMap;
@@ -977,8 +1761,6 @@ mod tests {
     }
 
     fn old_index(vectors: Vec<Vec<f32>>, ids: Vec<&str>, dimension: usize) -> old::Index {
-        // Sized from the vectors, not `dimension`: the hostile-dimension test
-        // passes 2^40, and the fixture must not be the thing that allocates it.
         let centroid = vec![0.0; vectors.first().map_or(0, Vec::len)];
         old::Index {
             embeddings: vectors
@@ -1018,17 +1800,11 @@ mod tests {
         assert_eq!(snapshot.count, 2);
         assert_eq!(snapshot.ids, vec!["a", "b"]);
         assert_eq!(snapshot.data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        assert_eq!(
-            snapshot.nlist, 0,
-            "the old index is discarded and retrained"
-        );
+        assert_eq!(snapshot.nlist, 0);
     }
 
     #[test]
     fn legacy_dimension_is_checked_not_trusted() {
-        // REGRESSION: `dimension` went straight into
-        // `Vec::with_capacity(count * dimension)`. `usize::MAX >> 2` is 2^62
-        // natively and 2^30 on wasm32, so the test compiles on both.
         for dimension in [usize::MAX, usize::MAX >> 2, 1 << 30, 2, 0] {
             let index = old_index(
                 vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]],
@@ -1036,7 +1812,7 @@ mod tests {
                 dimension,
             );
             let bytes = gzip(&bincode::serialize(&index).expect("bincode"));
-            assert!(read(&bytes).is_err(), "dimension {dimension}");
+            assert!(read(&bytes).is_err());
         }
     }
 
@@ -1052,8 +1828,6 @@ mod tests {
 
     #[test]
     fn imports_legacy_duplicate_ids_without_shifting() {
-        // The pre-0.1 engine never checked ids, so its snapshots can repeat
-        // one. The parser passes them through; the engine keeps the first.
         let index = old_index(
             vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![-1.0, 0.0]],
             vec!["a", "a", "b"],
@@ -1066,15 +1840,9 @@ mod tests {
         let engine =
             crate::engine::Engine::from_snapshot(snapshot, Default::default()).expect("load");
         assert_eq!(engine.len(), 2);
-        // `b` must still own `[-1, 0]`. Before the fix it was shifted onto the
-        // duplicate's `[0, 1]`, one unit of cosine distance away.
         let outcome = engine.search(&[-1.0, 0.0], 1).expect("search");
         let hit = &outcome.neighbors[0];
         assert_eq!(hit.id, "b");
-        assert!(
-            hit.distance.abs() < 1e-6,
-            "b is at distance {}",
-            hit.distance
-        );
+        assert!(hit.distance.abs() < 1e-6);
     }
 }

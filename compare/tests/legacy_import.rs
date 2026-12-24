@@ -68,7 +68,7 @@ fn imports_snapshots_from_the_pre_rewrite_engine() {
         // Every vector came across intact and kept its id: each one is its
         // own nearest neighbour at distance 0.
         for row in (0..count).step_by((count / 50).max(1)) {
-            let hit = &imported.search(&data[row], 1).neighbors[0];
+            let hit = &imported.search(&data[row], 1).expect("search").neighbors[0];
             assert_eq!(hit.id, format!("doc-{row}"), "n={count}");
             assert!(
                 hit.distance.abs() < 1e-6,

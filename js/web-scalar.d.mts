@@ -12,6 +12,10 @@ export type {
 
 export {
   LunaVDB,
+  LunaFulltext,
+  LunaPagedSegment,
+  fuseRankings,
+  tokenizeText,
   initSync,
   isSnapshot,
   simdBackend,

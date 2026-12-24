@@ -2,10 +2,14 @@
 
 const binding = require('./nodejs/luna_vdb.js')
 const { LunaWorker, createLunaWorker } = require('./worker.cjs')
-const { LunaStore, createLunaStore } = require('./store.cjs')
+const { LunaStore, createLunaStore, createLunaFulltextStore } = require('./store.cjs')
 
 module.exports = {
   LunaVDB: binding.LunaVDB,
+  LunaFulltext: binding.LunaFulltext,
+  LunaPagedSegment: binding.LunaPagedSegment,
+  fuseRankings: binding.fuseRankings,
+  tokenizeText: binding.tokenizeText,
   simdBackend: binding.simdBackend,
   version: binding.version,
   isSnapshot: binding.isSnapshot,
@@ -14,4 +18,5 @@ module.exports = {
   createLunaWorker,
   LunaStore,
   createLunaStore,
+  createLunaFulltextStore,
 }

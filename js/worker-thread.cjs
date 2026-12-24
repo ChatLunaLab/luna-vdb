@@ -12,10 +12,14 @@ const bindingPath = workerData && workerData.scalar
   : path.join(__dirname, 'nodejs', 'luna_vdb.js')
 
 const binding = require(bindingPath)
-const { LunaVDB } = binding
+const { LunaVDB, fuseRankings } = binding
+const { FtNamespaceRuntime } = require('./fulltext-runtime.cjs')
 
 /** @type {Map<number, InstanceType<typeof LunaVDB>>} */
 const handles = new Map()
+
+/** @type {Map<number, FtNamespaceRuntime>} */
+const ftHandles = new Map()
 
 function getHandle(handleId) {
   const db = handles.get(handleId)
@@ -23,6 +27,20 @@ function getHandle(handleId) {
     throw new Error(`luna-vdb worker handle ${handleId} does not exist`)
   }
   return db
+}
+
+function getFtHandle(handleId) {
+  const rt = ftHandles.get(handleId)
+  if (!rt) {
+    throw new Error(`luna-vdb fulltext worker handle ${handleId} does not exist`)
+  }
+  return rt
+}
+
+function toTransferableBytes(bytes) {
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? bytes
+    : bytes.slice()
 }
 
 function serializeError(error) {
@@ -67,10 +85,12 @@ parentPort.on('message', (msg) => {
         }
         const db = LunaVDB.deserialize(payload.bytes, payload.options)
         handles.set(handleId, db)
+        const stats = db.stats()
         result = {
-          size: db.size(),
-          dimension: db.dimension(),
-          distance: db.distance(),
+          size: stats.size,
+          dimension: stats.dimension,
+          distance: stats.distance,
+          stats,
         }
         break
       }
@@ -78,10 +98,12 @@ parentPort.on('message', (msg) => {
       case 'restoreInto': {
         const db = getHandle(handleId)
         db.restoreInto(payload.bytes)
+        const stats = db.stats()
         result = {
-          size: db.size(),
-          dimension: db.dimension(),
-          distance: db.distance(),
+          size: stats.size,
+          dimension: stats.dimension,
+          distance: stats.distance,
+          stats,
         }
         break
       }
@@ -110,19 +132,50 @@ parentPort.on('message', (msg) => {
       case 'upsertFlat': {
         const db = getHandle(handleId)
         db.upsertFlat(payload.ids, payload.data, payload.dim)
+        const stats = db.stats()
         result = {
-          size: db.size(),
-          dimension: db.dimension(),
+          size: stats.size,
+          dimension: stats.dimension,
+          stats,
         }
+        break
+      }
+
+      case 'upsertFlatWithPayloads': {
+        const db = getHandle(handleId)
+        db.upsertFlatWithPayloads(payload.ids, payload.data, payload.dim, payload.payloads)
+        const stats = db.stats()
+        result = {
+          size: stats.size,
+          dimension: stats.dimension,
+          stats,
+        }
+        break
+      }
+
+      case 'setPayloads': {
+        const db = getHandle(handleId)
+        db.setPayloads(payload.ids, payload.payloads)
+        result = {
+          payloadCount: db.stats().payloadCount,
+        }
+        break
+      }
+
+      case 'getPayload': {
+        const db = getHandle(handleId)
+        result = db.getPayload(payload.id)
         break
       }
 
       case 'remove': {
         const db = getHandle(handleId)
         db.remove(payload.ids)
+        const stats = db.stats()
         result = {
-          size: db.size(),
-          dimension: db.dimension(),
+          size: stats.size,
+          dimension: stats.dimension,
+          stats,
         }
         break
       }
@@ -143,13 +196,13 @@ parentPort.on('message', (msg) => {
 
       case 'search': {
         const db = getHandle(handleId)
-        result = db.search(payload.query, payload.k)
+        result = db.search(payload.query, payload.k, payload.options)
         break
       }
 
       case 'searchExact': {
         const db = getHandle(handleId)
-        result = db.searchExact(payload.query, payload.k)
+        result = db.searchExact(payload.query, payload.k, payload.options)
         break
       }
 
@@ -219,7 +272,119 @@ parentPort.on('message', (msg) => {
           db.free()
         }
         handles.clear()
+        for (const rt of ftHandles.values()) {
+          rt.close()
+        }
+        ftHandles.clear()
         result = undefined
+        break
+      }
+
+      // ---- Fulltext & Hybrid RPC ops -------------------------------------
+
+      case 'ftOpen': {
+        const prev = ftHandles.get(handleId)
+        if (prev) {
+          prev.close()
+          ftHandles.delete(handleId)
+        }
+        const rt = new FtNamespaceRuntime(binding, payload && payload.options)
+        const openRes = rt.open(
+          (payload && payload.segments) || [],
+          (payload && payload.walOps) || [],
+        )
+        ftHandles.set(handleId, rt)
+        for (const d of openRes.dirtyDels) {
+          d.bytes = toTransferableBytes(d.bytes)
+          transfer.push(d.bytes.buffer)
+        }
+        result = openRes
+        break
+      }
+
+      case 'ftUpsert': {
+        const rt = getFtHandle(handleId)
+        const res = rt.upsert(payload.items)
+        for (const d of res.dirtyDels) {
+          d.bytes = toTransferableBytes(d.bytes)
+          transfer.push(d.bytes.buffer)
+        }
+        result = res
+        break
+      }
+
+      case 'ftRemove': {
+        const rt = getFtHandle(handleId)
+        const res = rt.remove(payload.ids)
+        for (const d of res.dirtyDels) {
+          d.bytes = toTransferableBytes(d.bytes)
+          transfer.push(d.bytes.buffer)
+        }
+        result = res
+        break
+      }
+
+      case 'ftSearch': {
+        const rt = getFtHandle(handleId)
+        result = rt.search(payload.query, payload.options)
+        break
+      }
+
+      case 'ftFlush': {
+        const rt = getFtHandle(handleId)
+        const flushed = rt.flushMem()
+        const out = toTransferableBytes(flushed.bytes)
+        result = { bytes: out, docCount: flushed.docCount }
+        transfer.push(out.buffer)
+        break
+      }
+
+      case 'ftAttachSegment': {
+        const rt = getFtHandle(handleId)
+        result = rt.attachSegment(payload.spec)
+        break
+      }
+
+      case 'ftMerge': {
+        const rt = getFtHandle(handleId)
+        const merged = rt.mergeAllSegments()
+        const out = toTransferableBytes(merged.bytes)
+        result = { bytes: out, docCount: merged.docCount }
+        transfer.push(out.buffer)
+        break
+      }
+
+      case 'ftSwapMerged': {
+        const rt = getFtHandle(handleId)
+        result = rt.swapMergedSegment(payload ? payload.spec : null)
+        break
+      }
+
+      case 'ftClear': {
+        const rt = getFtHandle(handleId)
+        rt.clear()
+        result = undefined
+        break
+      }
+
+      case 'ftStats': {
+        const rt = getFtHandle(handleId)
+        result = rt.stats()
+        break
+      }
+
+      case 'ftClose': {
+        const rt = ftHandles.get(handleId)
+        if (rt) {
+          rt.close()
+          ftHandles.delete(handleId)
+        }
+        result = undefined
+        break
+      }
+
+      case 'fuseRankings': {
+        result = fuseRankings(payload.vectorHits, payload.textHits, payload.options)
         break
       }
 

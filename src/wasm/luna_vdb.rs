@@ -7,56 +7,36 @@
 //! `Result<_, JsValue>`, which `wasm-bindgen` turns into a normal throwable JS
 //! `Error`.
 //!
-//! That is the entire explanation for the "神秘的空指针" reports. When a Rust
-//! panic unwinds out of a wasm export, the wasm instance's state is poisoned:
-//! the shadow stack and the allocator are left inconsistent, so the *next*
-//! call into the module returns garbage instead of a value — which JS then
-//! reports as a null pointer, or as `undefined`, or as a silently wrong
-//! result. The panic itself is long gone from the console by then, so the crash
-//! appears to come from an unrelated line.
-//!
-//! Concrete triggers in the pre-1.0 bindings:
-//!
-//! * `deserialize()` on a truncated, corrupt, or older-format snapshot →
-//!   `bincode::deserialize_from(..).unwrap()`.
-//! * `add()` with a duplicate id or a mismatched dimension →
-//!   `engine::add(..).unwrap()`.
-//! * `remove()` of an id that is not present → `engine::remove(..).unwrap()`.
-//! * `serialize()` on an engine whose dimension no longer matches its rows.
-//!
 //! # Why the structured arguments are `JsValue`
 //!
-//! `index`, `add` and `remove` take their argument as a raw `JsValue` and
-//! decode it inside the method body. Declaring them as `Resource` /
-//! `Vec<String>` looks equivalent and is not: wasm-bindgen takes the handle's
-//! `&mut self` borrow *before* converting the arguments, and a failed
-//! conversion throws straight out of the export without running destructors.
-//! The borrow is never released, so one call with a malformed argument —
-//! `add({ embeddings: [{ id: 42, embeddings: [1] }] })` — left the handle
-//! permanently locked: every later call threw "recursive use of an object
-//! detected", and even `free()` failed. Decoding in the body turns the same
-//! mistake into an ordinary `Error` from that one call. The TypeScript
-//! signatures are unchanged, via `unchecked_param_type`.
+//! `index`, `add`, `upsert`, `remove`, and `search` options take their
+//! structured arguments as raw `JsValue` and decode them inside the method
+//! body so a malformed argument turns into a normal catchable JS `TypeError`
+//! without ever poisoning or locking the `&mut self` handle borrow.
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::engine::{
-    self, Engine, IndexOptions,
-    types::{Distance, EngineError},
+    self, CompiledFilter, Engine, IndexOptions, MetaValue,
+    meta::MAX_META_DEPTH,
+    types::{Distance, EngineError, Quantization},
 };
 use crate::utils::set_panic_hook;
 
 // ---------------------------------------------------------------------------
-// Transfer types
+// Transfer types (for TypeScript definitions via tsify)
 // ---------------------------------------------------------------------------
 
-/// A single `(id, vector)` pair, as consumed by `index`/`add`.
-#[derive(serde::Serialize, serde::Deserialize, tsify::Tsify, Debug, Clone, PartialEq)]
+/// A single `(id, vector, payload?)` entry, as consumed by `index`/`add`/`upsert`.
+#[derive(serde::Serialize, serde::Deserialize, tsify::Tsify, Debug, Clone, PartialEq, Default)]
 #[tsify(from_wasm_abi, into_wasm_abi)]
 pub struct EmbeddedResource {
     pub id: String,
     pub embeddings: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional, type = "unknown")]
+    pub payload: Option<MetaValue>,
 }
 
 /// A batch of [`EmbeddedResource`].
@@ -72,19 +52,26 @@ pub struct Resource {
 pub struct Neighbor {
     pub id: String,
     pub distance: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional, type = "unknown")]
+    pub payload: Option<MetaValue>,
+}
+
+/// Search options for `search`, `searchExact`, and `searchWithOptions`.
+#[derive(serde::Serialize, serde::Deserialize, tsify::Tsify, Debug, Clone, Default)]
+#[tsify(from_wasm_abi)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchOptions {
+    /// Minato-aligned structured metadata filter pushed down into Rust.
+    #[tsify(optional, type = "Record<string, unknown>")]
+    pub filter: Option<MetaValue>,
+    /// Leading matching results to skip (pagination). Default `0`.
+    pub offset: Option<usize>,
+    /// Attach decoded metadata `payload` on each returned neighbor. Default `false`.
+    pub include_payload: Option<bool>,
 }
 
 /// Search results plus diagnostics.
-///
-/// `scanned`/`rescored`/`cellsProbed` let a caller see how much work the index
-/// did. `exact` is `false` for an approximate answer — the default once the
-/// index exists — and `true` for `searchExact`, for `approximate: false`, and
-/// whenever the approximate search fell back to the exact one.
-///
-/// `rename_all` is load-bearing. Without it `cells_probed` goes over the wire
-/// as `cells_probed` while `LunaOptions` accepts `ivfThreshold`, so the JS
-/// surface contradicts itself and every field beyond the first word silently
-/// reads `undefined` — which is exactly what the package smoke test caught.
 #[derive(serde::Serialize, serde::Deserialize, tsify::Tsify, PartialEq, Debug, Default)]
 #[tsify(from_wasm_abi, into_wasm_abi)]
 #[serde(rename_all = "camelCase")]
@@ -92,12 +79,16 @@ pub struct SearchResult {
     pub neighbors: Vec<Neighbor>,
     /// Rows examined.
     pub scanned: usize,
-    /// Candidates that received an exact rescore after a PQ prefilter.
+    /// Candidates that received an exact / 4-bit rescore.
     pub rescored: usize,
     /// Coarse cells probed.
     pub cells_probed: usize,
-    /// `true` when the answer is exact.
+    /// `true` when the answer is mathematically exact.
     pub exact: bool,
+    /// Exact count of live rows matching `filter`, when a filter was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tsify(optional)]
+    pub total_matched: Option<usize>,
 }
 
 impl From<engine::SearchOutcome> for SearchResult {
@@ -109,21 +100,19 @@ impl From<engine::SearchOutcome> for SearchResult {
                 .map(|neighbor| Neighbor {
                     id: neighbor.id,
                     distance: neighbor.distance,
+                    payload: None,
                 })
                 .collect(),
             scanned: outcome.candidates_scored,
             rescored: outcome.rescored,
             cells_probed: outcome.cells_probed,
             exact: outcome.exact,
+            total_matched: outcome.total_matched,
         }
     }
 }
 
 /// Index statistics.
-///
-/// camelCase for the same reason as [`SearchResult`]: `pendingDeletes` and
-/// `memoryBytes` must match what `LunaOptions` and the rest of the JS-facing
-/// API use.
 #[derive(serde::Serialize, serde::Deserialize, tsify::Tsify, PartialEq, Debug)]
 #[tsify(into_wasm_abi)]
 #[serde(rename_all = "camelCase")]
@@ -138,14 +127,25 @@ pub struct Stats {
     pub nprobe: usize,
     /// `true` once IVF is in use.
     pub indexed: bool,
-    /// `true` when searches are approximate (`approximate: true`).
+    /// `true` when searches are configured as approximate (`approximate: true`).
     pub approximate: bool,
+    /// `true` when default searches are effectively exact (unquantized `f32`
+    /// and either unindexed, `approximate: false`, or `nprobe >= nlist`).
+    pub exact: bool,
     /// `true` once PQ codes are in use.
     pub pq: bool,
+    /// Active vector storage quantization: `"none" | "sq8" | "rabitq4"`.
+    pub quantization: String,
     /// Rows awaiting compaction.
     pub pending_deletes: usize,
-    /// Approximate heap footprint in bytes.
+    /// Approximate heap footprint in bytes (vectors + ids + index + metadata).
     pub memory_bytes: usize,
+    /// Number of live rows carrying metadata payloads.
+    pub payload_count: usize,
+    /// Approximate heap footprint of metadata TLV arena + lazy field indexes.
+    pub metadata_bytes: usize,
+    /// Number of lazily indexed metadata field paths currently cached.
+    pub indexed_fields: usize,
     /// Active SIMD backend: `"wasm-simd128" | "scalar"`.
     pub simd: String,
 }
@@ -159,8 +159,7 @@ pub struct LunaOptions {
     pub distance: Option<String>,
     /// Coarse cells. `null` picks `sqrt(size)`.
     pub nlist: Option<usize>,
-    /// Cells probed per query in approximate mode. `null` calibrates it at
-    /// build time for recall@10 of 0.95.
+    /// Cells probed per query in approximate mode.
     pub nprobe: Option<usize>,
     /// PQ subquantisers.
     pub pq_m: Option<usize>,
@@ -168,14 +167,12 @@ pub struct LunaOptions {
     pub pq_ksub: Option<usize>,
     /// Corpus size at which the IVF index is built. Default 4096.
     pub ivf_threshold: Option<usize>,
-    /// `true` (default) skips product quantisation. Set `false` to train a PQ
-    /// prefilter; it is used only in approximate mode, and dropped when it
-    /// cannot reach the recall target.
+    /// `true` (default) skips product quantisation.
     pub exact_rescore_only: Option<bool>,
-    /// `true` (default): probe the `nprobe` most promising cells, calibrated
-    /// so recall@10 stays at or above about 0.95 against the exact answer.
-    /// `false`: every search returns the exact nearest neighbours.
+    /// `true` (default): approximate search. `false`: exact search.
     pub approximate: Option<bool>,
+    /// Vector storage quantization: `"auto" | "none" | "sq8" | "rabitq4"`.
+    pub quantization: Option<String>,
 }
 
 impl LunaOptions {
@@ -211,32 +208,34 @@ impl LunaOptions {
         if let Some(approximate) = self.approximate {
             options.approximate = approximate;
         }
+        if let Some(quantization) = &self.quantization {
+            options.quantization = Quantization::parse(quantization).ok_or_else(|| {
+                EngineError::new(format!(
+                    "unknown quantization {quantization:?}; expected \"auto\", \"none\", \"sq8\" or \"rabitq4\""
+                ))
+            })?;
+        }
 
         Ok(options)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Argument decoding
+// Argument decoding & JS <-> MetaValue conversion
 // ---------------------------------------------------------------------------
 
-/// Convert an engine error into a JS exception.
-///
-/// The error class is a real `Error`, so `instanceof Error` works in a `catch`
-/// and the stack is preserved. We deliberately do *not* throw a bare string:
-/// that loses the stack and breaks `instanceof`, which is part of why a failed
-/// `deserialize` used to look like a mystery rather than an error.
-fn to_js(error: EngineError) -> JsValue {
+pub(crate) fn to_js(error: EngineError) -> JsValue {
     js_sys::Error::new(&error.message).into()
 }
 
-fn type_error(message: &str) -> JsValue {
+pub(crate) fn type_error(message: &str) -> JsValue {
     js_sys::TypeError::new(message).into()
 }
 
-/// Decode a structured argument, reporting a shape mismatch as a `TypeError`
-/// that names the argument.
-fn decode<T: serde::de::DeserializeOwned>(value: JsValue, what: &str) -> Result<T, JsValue> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(
+    value: JsValue,
+    what: &str,
+) -> Result<T, JsValue> {
     serde_wasm_bindgen::from_value(value)
         .map_err(|error| type_error(&format!("invalid {what}: {error}")))
 }
@@ -250,14 +249,7 @@ fn decode_options(value: JsValue) -> Result<IndexOptions, JsValue> {
         .map_err(to_js)
 }
 
-/// Copy snapshot bytes out of JS.
-///
-/// Accepts a `Uint8Array` (including a Node `Buffer`) or an `ArrayBuffer`. The
-/// previous `&[u8]` parameter took anything with a `length`: an `ArrayBuffer`,
-/// which has none, arrived as zero bytes and was reported as a truncated
-/// snapshot — an error message that sent people looking for corruption that
-/// was not there.
-fn bytes_from_js(value: &JsValue) -> Result<Vec<u8>, JsValue> {
+pub(crate) fn bytes_from_js(value: &JsValue) -> Result<Vec<u8>, JsValue> {
     if let Some(array) = value.dyn_ref::<js_sys::Uint8Array>() {
         return Ok(array.to_vec());
     }
@@ -269,8 +261,6 @@ fn bytes_from_js(value: &JsValue) -> Result<Vec<u8>, JsValue> {
     ))
 }
 
-/// The first bytes of a snapshot, without copying the rest — enough for the
-/// header sniffs, which used to copy the whole snapshot into wasm memory.
 fn header_from_js(value: &JsValue) -> Vec<u8> {
     let view = if let Some(array) = value.dyn_ref::<js_sys::Uint8Array>() {
         array.clone()
@@ -282,8 +272,6 @@ fn header_from_js(value: &JsValue) -> Vec<u8> {
     view.subarray(0, engine::codec::HEADER_LEN as u32).to_vec()
 }
 
-/// `true` for an object carrying an `embeddings` key — a [`Resource`], which
-/// no [`LunaOptions`] has.
 fn is_resource(value: &JsValue) -> bool {
     value.is_object()
         && js_sys::Reflect::has(value, &JsValue::from_str("embeddings")).unwrap_or(false)
@@ -320,6 +308,332 @@ fn decode_options_with_explicit_distance(
     Ok((options, explicit_distance))
 }
 
+/// Convert a JS value directly to `Option<MetaValue>` without JSON-string
+/// roundtrips, preserving the strict distinction between JS `undefined`
+/// (`None` / Missing) and JS `null` (`Some(MetaValue::Null)`).
+pub(crate) fn js_value_to_meta(
+    value: &JsValue,
+    depth: usize,
+) -> Result<Option<MetaValue>, JsValue> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    if depth > MAX_META_DEPTH {
+        return Err(type_error(&format!(
+            "metadata exceeds maximum nesting depth of {MAX_META_DEPTH}"
+        )));
+    }
+    if value.is_null() {
+        return Ok(Some(MetaValue::Null));
+    }
+    if let Some(b) = value.as_bool() {
+        return Ok(Some(MetaValue::Bool(b)));
+    }
+    if let Some(n) = value.as_f64() {
+        if !n.is_finite() {
+            return Err(type_error(
+                "metadata contains a non-finite number (NaN or infinity)",
+            ));
+        }
+        if n == 0.0 {
+            return Ok(Some(MetaValue::Int(0)));
+        }
+        const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+        if n.fract() == 0.0 && (-MAX_SAFE..=MAX_SAFE).contains(&n) {
+            return Ok(Some(MetaValue::Int(n as i64)));
+        }
+        return Ok(Some(MetaValue::Float(n)));
+    }
+    if let Some(s) = value.as_string() {
+        return Ok(Some(MetaValue::Str(s)));
+    }
+    if js_sys::Array::is_array(value) {
+        let arr: &js_sys::Array = value.unchecked_ref();
+        let len = arr.length() as usize;
+        let mut items = Vec::with_capacity(len);
+        for i in 0..arr.length() {
+            let elem = arr.get(i);
+            // Match JSON.stringify semantics: `undefined` inside an array becomes `null`.
+            match js_value_to_meta(&elem, depth + 1)? {
+                Some(meta) => items.push(meta),
+                None => items.push(MetaValue::Null),
+            }
+        }
+        return Ok(Some(MetaValue::Array(items)));
+    }
+    if value.is_object() && !value.is_function() {
+        let obj: &js_sys::Object = value.unchecked_ref();
+        let entries = js_sys::Object::entries(obj);
+        let mut pairs = Vec::with_capacity(entries.length() as usize);
+        for i in 0..entries.length() {
+            let pair = entries.get(i);
+            let pair_arr: &js_sys::Array = pair.unchecked_ref();
+            let Some(key) = pair_arr.get(0).as_string() else {
+                continue;
+            };
+            let val = pair_arr.get(1);
+            // Match JSON.stringify semantics: `undefined` object properties are omitted.
+            if let Some(meta) = js_value_to_meta(&val, depth + 1)? {
+                pairs.push((key, meta));
+            }
+        }
+        return Ok(Some(MetaValue::object(pairs)));
+    }
+    Err(type_error(
+        "metadata value must be JSON-compatible (null, boolean, finite number, string, array, or plain object)",
+    ))
+}
+
+/// Convert a [`MetaValue`] directly into a plain JS value (`null`, `boolean`,
+/// `number`, `string`, `Array`, or plain `{}` object — never `BigInt` for safe
+/// integers and never ES6 `Map`).
+pub(crate) fn meta_to_js(value: &MetaValue) -> JsValue {
+    match value {
+        MetaValue::Null => JsValue::NULL,
+        MetaValue::Bool(b) => JsValue::from_bool(*b),
+        MetaValue::Int(i) => JsValue::from_f64(*i as f64),
+        MetaValue::Float(f) => JsValue::from_f64(*f),
+        MetaValue::Str(s) => JsValue::from_str(s),
+        MetaValue::Array(items) => {
+            let arr = js_sys::Array::new_with_length(items.len() as u32);
+            for (i, item) in items.iter().enumerate() {
+                arr.set(i as u32, meta_to_js(item));
+            }
+            arr.into()
+        }
+        MetaValue::Object(entries) => {
+            let obj = js_sys::Object::new();
+            for (k, v) in entries {
+                let _ = js_sys::Reflect::set(&obj, &JsValue::from_str(k), &meta_to_js(v));
+            }
+            obj.into()
+        }
+    }
+}
+
+fn decode_payloads_array(
+    value: JsValue,
+    expected_len: usize,
+) -> Result<Vec<Option<MetaValue>>, JsValue> {
+    if !js_sys::Array::is_array(&value) {
+        return Err(type_error("payloads must be an array"));
+    }
+    let arr: &js_sys::Array = value.unchecked_ref();
+    let len = arr.length() as usize;
+    if len != expected_len {
+        return Err(type_error(&format!(
+            "payloads length mismatch: expected {expected_len}, got {len}"
+        )));
+    }
+    let mut out = Vec::with_capacity(len);
+    for i in 0..arr.length() {
+        out.push(js_value_to_meta(&arr.get(i), 0)?);
+    }
+    Ok(out)
+}
+
+type DecodedResourceItem = (String, Vec<f32>, Option<MetaValue>);
+
+fn decode_resource(value: JsValue) -> Result<Vec<DecodedResourceItem>, JsValue> {
+    if !value.is_object() || value.is_null() || js_sys::Array::is_array(&value) {
+        return Err(type_error(
+            "invalid resource: expected an object with an embeddings array",
+        ));
+    }
+    let emb_prop = js_sys::Reflect::get(&value, &JsValue::from_str("embeddings"))
+        .map_err(|_| type_error("invalid resource: failed to read embeddings"))?;
+    if !js_sys::Array::is_array(&emb_prop) {
+        return Err(type_error("invalid resource: embeddings must be an array"));
+    }
+    let arr: &js_sys::Array = emb_prop.unchecked_ref();
+    let len = arr.length() as usize;
+    let mut items = Vec::with_capacity(len);
+
+    let key_id = JsValue::from_str("id");
+    let key_emb = JsValue::from_str("embeddings");
+    let key_payload = JsValue::from_str("payload");
+
+    for i in 0..arr.length() {
+        let entry = arr.get(i);
+        if !entry.is_object() || entry.is_null() || js_sys::Array::is_array(&entry) {
+            return Err(type_error(&format!(
+                "invalid resource: item at index {i} must be an object"
+            )));
+        }
+        let id_val = js_sys::Reflect::get(&entry, &key_id)
+            .map_err(|_| type_error(&format!("invalid resource: missing id at index {i}")))?;
+        let Some(id) = id_val.as_string() else {
+            return Err(type_error(&format!(
+                "invalid resource: id at index {i} must be a string"
+            )));
+        };
+
+        let vec_val = js_sys::Reflect::get(&entry, &key_emb).map_err(|_| {
+            type_error(&format!(
+                "invalid resource: missing embeddings at index {i}"
+            ))
+        })?;
+        let vector: Vec<f32> = if let Some(typed) = vec_val.dyn_ref::<js_sys::Float32Array>() {
+            typed.to_vec()
+        } else if js_sys::Array::is_array(&vec_val) {
+            let va: &js_sys::Array = vec_val.unchecked_ref();
+            let mut v = Vec::with_capacity(va.length() as usize);
+            for j in 0..va.length() {
+                let Some(num) = va.get(j).as_f64() else {
+                    return Err(type_error(&format!(
+                        "invalid resource: embedding value at item {i}[{j}] must be a number"
+                    )));
+                };
+                v.push(num as f32);
+            }
+            v
+        } else {
+            return Err(type_error(&format!(
+                "invalid resource: embeddings at index {i} must be a number[] or Float32Array"
+            )));
+        };
+
+        let payload_val = js_sys::Reflect::get(&entry, &key_payload).unwrap_or(JsValue::UNDEFINED);
+        let payload = js_value_to_meta(&payload_val, 0)?;
+
+        items.push((id, vector, payload));
+    }
+
+    Ok(items)
+}
+
+struct ParsedSearchOptions {
+    filter: Option<CompiledFilter>,
+    offset: usize,
+    include_payload: bool,
+}
+
+fn decode_search_options(value: JsValue) -> Result<ParsedSearchOptions, JsValue> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(ParsedSearchOptions {
+            filter: None,
+            offset: 0,
+            include_payload: false,
+        });
+    }
+    if !value.is_object() || js_sys::Array::is_array(&value) {
+        return Err(type_error("search options must be an object"));
+    }
+
+    let offset_val =
+        js_sys::Reflect::get(&value, &JsValue::from_str("offset")).unwrap_or(JsValue::UNDEFINED);
+    let offset = if offset_val.is_undefined() || offset_val.is_null() {
+        0usize
+    } else if let Some(n) = offset_val.as_f64() {
+        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > (usize::MAX as f64) {
+            return Err(type_error(
+                "search options.offset must be a non-negative integer",
+            ));
+        }
+        n as usize
+    } else {
+        return Err(type_error(
+            "search options.offset must be a non-negative integer",
+        ));
+    };
+
+    let inc_val = js_sys::Reflect::get(&value, &JsValue::from_str("includePayload"))
+        .unwrap_or(JsValue::UNDEFINED);
+    let include_payload = if inc_val.is_undefined() || inc_val.is_null() {
+        false
+    } else if let Some(b) = inc_val.as_bool() {
+        b
+    } else {
+        return Err(type_error(
+            "search options.includePayload must be a boolean",
+        ));
+    };
+
+    let filter_val =
+        js_sys::Reflect::get(&value, &JsValue::from_str("filter")).unwrap_or(JsValue::UNDEFINED);
+    let filter = if filter_val.is_undefined() || filter_val.is_null() {
+        None
+    } else {
+        let Some(meta) = js_value_to_meta(&filter_val, 0)? else {
+            return Err(type_error("search options.filter must be an object"));
+        };
+        let compiled = CompiledFilter::compile(&meta).map_err(|e| type_error(&e.message))?;
+        Some(compiled)
+    };
+
+    Ok(ParsedSearchOptions {
+        filter,
+        offset,
+        include_payload,
+    })
+}
+
+fn search_outcome_to_js(
+    engine: &Engine,
+    outcome: engine::SearchOutcome,
+    offset: usize,
+    k: usize,
+    include_payload: bool,
+) -> JsValue {
+    let slice = if offset >= outcome.neighbors.len() {
+        &[][..]
+    } else {
+        let end = offset.saturating_add(k).min(outcome.neighbors.len());
+        &outcome.neighbors[offset..end]
+    };
+
+    let neighbors = js_sys::Array::new_with_length(slice.len() as u32);
+    let key_id = JsValue::from_str("id");
+    let key_dist = JsValue::from_str("distance");
+    let key_payload = JsValue::from_str("payload");
+
+    for (idx, neighbor) in slice.iter().enumerate() {
+        let item = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&item, &key_id, &JsValue::from_str(&neighbor.id));
+        let _ = js_sys::Reflect::set(
+            &item,
+            &key_dist,
+            &JsValue::from_f64(neighbor.distance as f64),
+        );
+        if include_payload && let Some(meta) = engine.get_meta(&neighbor.id) {
+            let _ = js_sys::Reflect::set(&item, &key_payload, &meta_to_js(&meta));
+        }
+        neighbors.set(idx as u32, item.into());
+    }
+
+    let obj = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("neighbors"), &neighbors);
+    let _ = js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("scanned"),
+        &JsValue::from_f64(outcome.candidates_scored as f64),
+    );
+    let _ = js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("rescored"),
+        &JsValue::from_f64(outcome.rescored as f64),
+    );
+    let _ = js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("cellsProbed"),
+        &JsValue::from_f64(outcome.cells_probed as f64),
+    );
+    let _ = js_sys::Reflect::set(
+        &obj,
+        &JsValue::from_str("exact"),
+        &JsValue::from_bool(outcome.exact),
+    );
+    if let Some(total) = outcome.total_matched {
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("totalMatched"),
+            &JsValue::from_f64(total as f64),
+        );
+    }
+
+    obj.into()
+}
+
 // ---------------------------------------------------------------------------
 // LunaVDB
 // ---------------------------------------------------------------------------
@@ -329,32 +643,18 @@ fn decode_options_with_explicit_distance(
 #[derive(Debug)]
 pub struct LunaVDB {
     engine: Engine,
-    /// Retained so `index()` rebuilds with the same tuning, and so a restore
-    /// keeps the caller's search-time options.
     options: IndexOptions,
 }
 
 #[wasm_bindgen]
 impl LunaVDB {
     /// Create a database.
-    ///
-    /// ```js
-    /// const db = new LunaVDB();
-    /// const db = new LunaVDB({ distance: "cosine" });
-    /// const db = new LunaVDB({ embeddings: [{ id: "a", embeddings: [1, 0] }] });
-    /// ```
-    ///
-    /// The last form is the 0.0.x constructor, which took the initial vectors
-    /// rather than options; it builds with default options, like `index()`.
     #[wasm_bindgen(constructor)]
     pub fn new(
         #[wasm_bindgen(unchecked_optional_param_type = "LunaOptions | Resource")] options: JsValue,
     ) -> Result<LunaVDB, JsValue> {
         set_panic_hook();
 
-        // Without this branch a 0.0.x `new LunaVDB({ embeddings })` would
-        // decode as options with nothing set and silently yield an empty
-        // database.
         if is_resource(&options) {
             let mut db = LunaVDB {
                 engine: Engine::new(IndexOptions::default()),
@@ -371,61 +671,96 @@ impl LunaVDB {
         })
     }
 
-    /// Build from a batch, replacing any existing contents. A failed build
-    /// leaves the existing contents in place.
+    /// Build from a batch (with optional per-item `payload`), replacing any
+    /// existing contents.
     pub fn index(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "Resource")] resource: JsValue,
     ) -> Result<(), JsValue> {
-        let resource: Resource = decode(resource, "resource")?;
+        let items = decode_resource(resource)?;
+        let mut data = Vec::with_capacity(items.len());
+        let mut ids = Vec::with_capacity(items.len());
+        let mut payloads = Vec::with_capacity(items.len());
+        let mut has_any_payload = false;
 
-        let mut data = Vec::with_capacity(resource.embeddings.len());
-        let mut ids = Vec::with_capacity(resource.embeddings.len());
-        for item in resource.embeddings {
-            data.push(item.embeddings);
-            ids.push(item.id);
+        for (id, vector, payload) in items {
+            if payload.is_some() {
+                has_any_payload = true;
+            }
+            ids.push(id);
+            data.push(vector);
+            payloads.push(payload);
         }
 
-        self.engine = Engine::build(&data, &ids, self.options).map_err(to_js)?;
+        self.engine = if has_any_payload {
+            Engine::build_with_meta(&data, &ids, &payloads, self.options).map_err(to_js)?
+        } else {
+            Engine::build(&data, &ids, self.options).map_err(to_js)?
+        };
         Ok(())
     }
 
-    /// Add a batch. All-or-nothing: a duplicate id, a dimension mismatch or a
-    /// non-finite value anywhere in the batch throws and adds nothing.
+    /// Build from a flat row-major Float32Array (`ids.length * dim === data.length`),
+    /// replacing any existing contents.
+    #[wasm_bindgen(js_name = indexFlat)]
+    pub fn index_flat(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "string[]")] ids: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Float32Array")] data: JsValue,
+        dim: usize,
+    ) -> Result<(), JsValue> {
+        let ids: Vec<String> = decode(ids, "ids")?;
+        let array = data
+            .dyn_ref::<js_sys::Float32Array>()
+            .ok_or_else(|| type_error("data must be a Float32Array"))?;
+        let values = array.to_vec();
+        self.engine = Engine::build_flat(&ids, &values, dim, self.options).map_err(to_js)?;
+        Ok(())
+    }
+
+    /// Add a batch (with optional per-item `payload`). All-or-nothing.
     pub fn add(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "Resource")] resource: JsValue,
     ) -> Result<(), JsValue> {
-        let resource: Resource = decode(resource, "resource")?;
-        let items: Vec<(String, Vec<f32>)> = resource
-            .embeddings
-            .into_iter()
-            .map(|item| (item.id, item.embeddings))
-            .collect();
-
-        self.engine.add_many(&items).map_err(to_js)
+        let items = decode_resource(resource)?;
+        let has_any_payload = items.iter().any(|(_, _, p)| p.is_some());
+        if has_any_payload {
+            self.engine.add_many_with_meta(&items).map_err(to_js)
+        } else {
+            let plain: Vec<(String, Vec<f32>)> =
+                items.into_iter().map(|(id, v, _)| (id, v)).collect();
+            self.engine.add_many(&plain).map_err(to_js)
+        }
     }
 
-    /// Upsert a batch (replacing existing ids cleanly, last-write-wins).
-    /// All-or-nothing: an empty vector, dimension mismatch, or non-finite value
-    /// anywhere in the batch throws and writes nothing.
+    /// Add a flat row-major Float32Array batch (`ids.length * dim === data.length`).
+    #[wasm_bindgen(js_name = addFlat)]
+    pub fn add_flat(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "string[]")] ids: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Float32Array")] data: JsValue,
+        dim: usize,
+    ) -> Result<(), JsValue> {
+        let ids: Vec<String> = decode(ids, "ids")?;
+        let array = data
+            .dyn_ref::<js_sys::Float32Array>()
+            .ok_or_else(|| type_error("data must be a Float32Array"))?;
+        let values = array.to_vec();
+        self.engine.add_flat(&ids, &values, dim).map_err(to_js)
+    }
+
+    /// Upsert a batch (replacing existing ids cleanly, last-write-wins, with
+    /// optional per-item `payload`). All-or-nothing.
     pub fn upsert(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "Resource")] resource: JsValue,
     ) -> Result<(), JsValue> {
-        let resource: Resource = decode(resource, "resource")?;
-        let items: Vec<(String, Vec<f32>)> = resource
-            .embeddings
-            .into_iter()
-            .map(|item| (item.id, item.embeddings))
-            .collect();
-
-        self.engine.upsert_many(&items).map_err(to_js)
+        let items = decode_resource(resource)?;
+        self.engine.upsert_many_with_meta(&items).map_err(to_js)
     }
 
     /// Upsert a flat row-major Float32Array batch (`ids.length * dim === data.length`).
-    /// Much faster than `upsert()` for large batches because floats copy directly
-    /// into Wasm linear memory without per-element JS reflection.
     #[wasm_bindgen(js_name = upsertFlat)]
     pub fn upsert_flat(
         &mut self,
@@ -439,6 +774,49 @@ impl LunaVDB {
             .ok_or_else(|| type_error("data must be a Float32Array"))?;
         let values = array.to_vec();
         self.engine.upsert_flat(&ids, &values, dim).map_err(to_js)
+    }
+
+    /// Upsert a flat row-major Float32Array batch together with per-item
+    /// JSON-compatible metadata payloads (`payloads.length === ids.length`).
+    #[wasm_bindgen(js_name = upsertFlatWithPayloads)]
+    pub fn upsert_flat_with_payloads(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "string[]")] ids: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Float32Array")] data: JsValue,
+        dim: usize,
+        #[wasm_bindgen(unchecked_param_type = "unknown[]")] payloads: JsValue,
+    ) -> Result<(), JsValue> {
+        let ids: Vec<String> = decode(ids, "ids")?;
+        let array = data
+            .dyn_ref::<js_sys::Float32Array>()
+            .ok_or_else(|| type_error("data must be a Float32Array"))?;
+        let values = array.to_vec();
+        let metas = decode_payloads_array(payloads, ids.len())?;
+        self.engine
+            .upsert_flat_with_meta(&ids, &values, dim, &metas)
+            .map_err(to_js)
+    }
+
+    /// Set or replace metadata payloads for existing live IDs (unknown IDs are
+    /// ignored idempotently; `undefined` clears an existing payload).
+    #[wasm_bindgen(js_name = setPayloads)]
+    pub fn set_payloads(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "string[]")] ids: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "unknown[]")] payloads: JsValue,
+    ) -> Result<(), JsValue> {
+        let ids: Vec<String> = decode(ids, "ids")?;
+        let metas = decode_payloads_array(payloads, ids.len())?;
+        self.engine.set_meta_many(&ids, &metas).map_err(to_js)
+    }
+
+    /// Retrieve the metadata payload stored for `id`, or `undefined` if absent.
+    #[wasm_bindgen(js_name = getPayload)]
+    pub fn get_payload(&self, id: &str) -> JsValue {
+        match self.engine.get_meta(id) {
+            Some(meta) => meta_to_js(&meta),
+            None => JsValue::UNDEFINED,
+        }
     }
 
     /// Remove ids idempotently: missing or repeated ids are ignored cleanly.
@@ -455,23 +833,77 @@ impl LunaVDB {
         self.engine.clear();
     }
 
-    /// `k` nearest neighbours of `query`. `k` larger than `size()` returns
-    /// every vector. Throws on empty query, non-finite values, or dimension mismatch.
-    pub fn search(&self, query: Vec<f32>, k: usize) -> Result<SearchResult, JsValue> {
+    /// `k` nearest neighbours of `query`, with optional pushdown `filter`,
+    /// `offset`, and `includePayload`.
+    #[wasm_bindgen(js_name = search, unchecked_return_type = "SearchResult")]
+    pub fn search_js(
+        &self,
+        mut query: Vec<f32>,
+        k: usize,
+        #[wasm_bindgen(unchecked_optional_param_type = "SearchOptions")] options: JsValue,
+    ) -> Result<JsValue, JsValue> {
         check_query(&query)?;
-        self.engine.search(&query, k).map(Into::into).map_err(to_js)
+        let parsed = decode_search_options(options)?;
+        let fetch_k = k.saturating_add(parsed.offset);
+        let outcome = match parsed.filter {
+            Some(ref filter) => self
+                .engine
+                .search_filtered_in_place(&mut query, fetch_k, filter)
+                .map_err(to_js)?,
+            None => self
+                .engine
+                .search_in_place(&mut query, fetch_k)
+                .map_err(to_js)?,
+        };
+        Ok(search_outcome_to_js(
+            &self.engine,
+            outcome,
+            parsed.offset,
+            k,
+            parsed.include_payload,
+        ))
     }
 
-    /// Brute-force search, ignoring the index: the exact answer, for when
-    /// recall must be 1 or for measuring what the default `search` returns.
-    /// Throws on empty query, non-finite values, or dimension mismatch.
-    #[wasm_bindgen(js_name = searchExact)]
-    pub fn search_exact(&self, query: Vec<f32>, k: usize) -> Result<SearchResult, JsValue> {
+    /// Named alias of `search(query, k, options)`.
+    #[wasm_bindgen(js_name = searchWithOptions, unchecked_return_type = "SearchResult")]
+    pub fn search_with_options(
+        &self,
+        query: Vec<f32>,
+        k: usize,
+        #[wasm_bindgen(unchecked_optional_param_type = "SearchOptions")] options: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        self.search_js(query, k, options)
+    }
+
+    /// Exact search (ignoring IVF approximation), with optional pushdown
+    /// `filter`, `offset`, and `includePayload`.
+    #[wasm_bindgen(js_name = searchExact, unchecked_return_type = "SearchResult")]
+    pub fn search_exact_js(
+        &self,
+        mut query: Vec<f32>,
+        k: usize,
+        #[wasm_bindgen(unchecked_optional_param_type = "SearchOptions")] options: JsValue,
+    ) -> Result<JsValue, JsValue> {
         check_query(&query)?;
-        self.engine
-            .search_exact(&query, k)
-            .map(Into::into)
-            .map_err(to_js)
+        let parsed = decode_search_options(options)?;
+        let fetch_k = k.saturating_add(parsed.offset);
+        let outcome = match parsed.filter {
+            Some(ref filter) => self
+                .engine
+                .search_exact_filtered_in_place(&mut query, fetch_k, filter)
+                .map_err(to_js)?,
+            None => self
+                .engine
+                .search_exact_in_place(&mut query, fetch_k)
+                .map_err(to_js)?,
+        };
+        Ok(search_outcome_to_js(
+            &self.engine,
+            outcome,
+            parsed.offset,
+            k,
+            parsed.include_payload,
+        ))
     }
 
     /// Switch between approximate (default) and exact search.
@@ -518,9 +950,14 @@ impl LunaVDB {
             nprobe: self.engine.nprobe(),
             indexed: self.engine.is_indexed(),
             approximate: self.engine.options().approximate,
+            exact: self.engine.is_exact_effective(),
             pq: self.engine.has_pq(),
+            quantization: self.engine.quantization().as_str().to_string(),
             pending_deletes: self.engine.dead_rows(),
             memory_bytes: self.engine.memory_bytes(),
+            payload_count: self.engine.payload_count(),
+            metadata_bytes: self.engine.metadata_bytes(),
+            indexed_fields: self.engine.indexed_fields_count(),
             simd: crate::simd_backend().to_string(),
         }
     }
@@ -531,10 +968,6 @@ impl LunaVDB {
     }
 
     /// Serialise to a `Uint8Array`.
-    ///
-    /// `compressed` defaults to `true`; pass `false` when the bytes are going
-    /// straight back into `LunaVDB.deserialize` in the same process, where the
-    /// compress/decompress round trip costs more than the smaller transfer.
     #[wasm_bindgen(js_name = serialize)]
     pub fn serialize(&self, compressed: Option<bool>) -> Result<Vec<u8>, JsValue> {
         self.engine
@@ -543,14 +976,6 @@ impl LunaVDB {
     }
 
     /// Restore from `serialize()` output (a `Uint8Array` or `ArrayBuffer`).
-    ///
-    /// Accepts snapshots written by luna-vdb ≤ 0.0.12 (the gzip/bincode format)
-    /// as well as the current format. A truncated, corrupt or oversized payload
-    /// throws an `Error`; it never aborts the instance.
-    ///
-    /// `options` overrides search-time tuning — `nprobe` and `approximate`.
-    /// The distance metric always comes from the snapshot, because the stored
-    /// vectors were prepared for it.
     pub fn deserialize(
         #[wasm_bindgen(unchecked_param_type = "Uint8Array | ArrayBuffer")] bytes: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "LunaOptions")] options: JsValue,
@@ -577,8 +1002,7 @@ impl LunaVDB {
         })
     }
 
-    /// Restore *in place*, reusing this handle and its options. A failed
-    /// restore leaves the current contents untouched.
+    /// Restore *in place*, reusing this handle and its options.
     #[wasm_bindgen(js_name = restoreInto)]
     pub fn restore_into(
         &mut self,
@@ -586,8 +1010,6 @@ impl LunaVDB {
     ) -> Result<(), JsValue> {
         let bytes = bytes_from_js(&bytes)?;
         let engine = engine::load_with_options(&bytes, self.options).map_err(to_js)?;
-        // Keep the snapshot's metric for later `index()` calls, so a rebuild
-        // does not silently switch e.g. a cosine index to euclidean.
         self.options = engine.options();
         self.engine = engine;
         Ok(())
@@ -600,29 +1022,40 @@ impl LunaVDB {
     }
 }
 
+/// Rust-side convenience helpers preserving 2-argument typed `SearchResult`
+/// signatures for wasm-bindgen-test suites and Rust callers.
+impl LunaVDB {
+    pub fn search(&self, mut query: Vec<f32>, k: usize) -> Result<SearchResult, JsValue> {
+        check_query(&query)?;
+        self.engine
+            .search_in_place(&mut query, k)
+            .map(Into::into)
+            .map_err(to_js)
+    }
+
+    pub fn search_exact(&self, mut query: Vec<f32>, k: usize) -> Result<SearchResult, JsValue> {
+        check_query(&query)?;
+        self.engine
+            .search_exact_in_place(&mut query, k)
+            .map(Into::into)
+            .map_err(to_js)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Free functions
-//
-// The Rust names collide with the crate-root helpers of the same name, which
-// shadow these glob re-exports for Rust callers; JS sees them by `js_name`.
 // ---------------------------------------------------------------------------
 
-/// Which SIMD backend this build uses.
 #[wasm_bindgen(js_name = simdBackend)]
 pub fn simd_backend() -> String {
     crate::simd_backend().to_string()
 }
 
-/// Current crate version, for diagnostics.
 #[wasm_bindgen(js_name = version)]
 pub fn version() -> String {
     crate::version().to_string()
 }
 
-/// `true` if `bytes` looks like a snapshot this build can read.
-///
-/// Cheap header sniff — useful before committing to a large `deserialize` call,
-/// or for telling the user which file is the problem.
 #[wasm_bindgen(js_name = isSnapshot)]
 pub fn is_snapshot(
     #[wasm_bindgen(unchecked_param_type = "Uint8Array | ArrayBuffer")] bytes: JsValue,
@@ -630,7 +1063,6 @@ pub fn is_snapshot(
     engine::codec::is_snapshot(&header_from_js(&bytes))
 }
 
-/// Snapshot format version of `bytes`, or `0` if unrecognised.
 #[wasm_bindgen(js_name = snapshotVersion)]
 pub fn snapshot_version(
     #[wasm_bindgen(unchecked_param_type = "Uint8Array | ArrayBuffer")] bytes: JsValue,

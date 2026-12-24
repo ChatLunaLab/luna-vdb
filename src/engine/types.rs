@@ -54,6 +54,70 @@ impl Distance {
     }
 }
 
+/// Vector storage quantization mode.
+///
+/// The numeric discriminants for the concrete on-disk formats (`None = 0`,
+/// `Sq8 = 1`, `RaBitQ4 = 2`) are part of the `LVD3` wire format — never
+/// renumber them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Quantization {
+    /// Automatically keep exact `f32` below `ivf_threshold` (or when
+    /// `approximate == false`), and switch to `RaBitQ4` (dropping `f32`) once
+    /// the IVF index builds.
+    Auto,
+    /// Exact `f32` storage (no quantization).
+    #[default]
+    None,
+    /// Per-vector affine 8-bit scalar quantization (~4× smaller, ~99%+ recall).
+    Sq8,
+    /// 4-bit Extended RaBitQ with 1+3 bit Dual-Plane FastScan (~7.5× smaller,
+    /// ≥96% recall, 10–30× faster).
+    #[serde(rename = "rabitq4")]
+    RaBitQ4,
+}
+
+impl Quantization {
+    /// On-disk format code for concrete storage modes (`0 = f32`, `1 = sq8`, `2 = rabitq4`).
+    #[inline]
+    pub fn to_storage_u8(self) -> u8 {
+        match self {
+            Quantization::None | Quantization::Auto => 0,
+            Quantization::Sq8 => 1,
+            Quantization::RaBitQ4 => 2,
+        }
+    }
+
+    #[inline]
+    pub fn from_storage_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Quantization::None),
+            1 => Some(Quantization::Sq8),
+            2 => Some(Quantization::RaBitQ4),
+            _ => None,
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Some(Quantization::Auto),
+            "none" | "f32" | "exact" => Some(Quantization::None),
+            "sq8" | "int8" | "i8" => Some(Quantization::Sq8),
+            "rabitq4" | "rabitq" | "bq4" | "4bit" => Some(Quantization::RaBitQ4),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Quantization::Auto => "auto",
+            Quantization::None => "none",
+            Quantization::Sq8 => "sq8",
+            Quantization::RaBitQ4 => "rabitq4",
+        }
+    }
+}
+
 /// Every failure the engine can report. There is deliberately no `panic!` on
 /// the user-input path: JS callers get one of these converted into a catchable
 /// exception, never a poisoned wasm instance.
@@ -111,27 +175,31 @@ impl std::error::Error for EngineError {}
 #[derive(Debug, Clone, Default)]
 pub struct VectorStore {
     data: Vec<f32>,
-    /// `sum(v_i^2)` per row, precomputed once. Euclidean reuses it to avoid a
-    /// second pass over the row; Cosine keeps it as the magnitude.
-    cache: Vec<f32>,
     dim: usize,
+    rows: usize,
 }
 
 impl VectorStore {
     pub fn new(dim: usize) -> Self {
         Self {
             data: Vec::new(),
-            cache: Vec::new(),
             dim,
+            rows: 0,
         }
     }
 
     pub fn with_capacity(dim: usize, rows: usize) -> Self {
         Self {
             data: Vec::with_capacity(dim.saturating_mul(rows)),
-            cache: Vec::with_capacity(rows),
             dim,
+            rows: 0,
         }
+    }
+
+    /// Adopt a pre-built flat row-major buffer directly without copying.
+    pub fn from_flat(dim: usize, data: Vec<f32>) -> Self {
+        let rows = data.len().checked_div(dim).unwrap_or(0);
+        Self { data, dim, rows }
     }
 
     #[inline]
@@ -142,12 +210,12 @@ impl VectorStore {
     /// Number of *rows*, including rows whose vector has been logically deleted.
     #[inline]
     pub fn rows(&self) -> usize {
-        self.cache.len()
+        self.rows
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
+        self.rows == 0
     }
 
     /// # Panics
@@ -163,9 +231,10 @@ impl VectorStore {
         }
     }
 
+    /// Squared L2 norm of row `index`, computed on demand.
     #[inline]
     pub fn cache_attr(&self, index: usize) -> f32 {
-        self.cache.get(index).copied().unwrap_or(0.0)
+        crate::engine::simd::norm_sq(self.row(index))
     }
 
     /// Append one row. Returns its row index.
@@ -174,7 +243,7 @@ impl VectorStore {
     /// this mirrors the old `prepare_vector` behaviour so a client that sends a
     /// slightly-off dimension keeps working instead of throwing.
     pub fn push(&mut self, vector: &[f32]) -> usize {
-        let index = self.rows();
+        let index = self.rows;
         let start = self.data.len();
         self.data.resize(start + self.dim, 0.0);
 
@@ -183,14 +252,19 @@ impl VectorStore {
             self.data[start..start + copy].copy_from_slice(&vector[..copy]);
         }
 
-        let row = &self.data[start..start + self.dim];
-        self.cache.push(crate::engine::simd::norm_sq(row));
+        self.rows += 1;
         index
     }
 
     pub fn clear(&mut self) {
         self.data.clear();
-        self.cache.clear();
+        self.data.shrink_to_fit();
+        self.rows = 0;
+    }
+
+    #[inline]
+    pub fn data_slice(&self) -> &[f32] {
+        &self.data
     }
 
     /// Rebuild the arena from the rows listed in `keep`, in that order.
@@ -212,7 +286,6 @@ impl VectorStore {
 
         let dim = self.dim;
         let mut data = Vec::with_capacity(keep.len().saturating_mul(dim));
-        let mut cache = Vec::with_capacity(keep.len());
 
         for &row in keep {
             let row = row as usize;
@@ -222,15 +295,14 @@ impl VectorStore {
             } else {
                 data.resize(data.len() + dim, 0.0);
             }
-            cache.push(self.cache.get(row).copied().unwrap_or(0.0));
         }
 
         self.data = data;
-        self.cache = cache;
+        self.rows = keep.len();
     }
 
     /// Byte size of the backing buffers, for `stats()`.
     pub fn memory_bytes(&self) -> usize {
-        self.data.len() * std::mem::size_of::<f32>() + self.cache.len() * std::mem::size_of::<f32>()
+        self.data.len() * std::mem::size_of::<f32>()
     }
 }

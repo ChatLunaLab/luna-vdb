@@ -1,6 +1,10 @@
 import rawInit, {
   initSync as rawInitSync,
   LunaVDB,
+  LunaFulltext,
+  LunaPagedSegment,
+  fuseRankings,
+  tokenizeText,
   simdBackend,
   version,
   isSnapshot,
@@ -52,5 +56,15 @@ export function initSync(module) {
   return exports
 }
 
-export { LunaVDB, simdBackend, version, isSnapshot, snapshotVersion }
+export {
+  LunaVDB,
+  LunaFulltext,
+  LunaPagedSegment,
+  fuseRankings,
+  tokenizeText,
+  simdBackend,
+  version,
+  isSnapshot,
+  snapshotVersion,
+}
 export default init

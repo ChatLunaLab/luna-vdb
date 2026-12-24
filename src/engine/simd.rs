@@ -138,6 +138,119 @@ pub fn scalar_norm_sq(a: &[f32]) -> f32 {
     total
 }
 
+/// Scalar 1×4 dot product: computes `[dot(q, v0), dot(q, v1), dot(q, v2), dot(q, v3)]`.
+#[inline]
+pub fn scalar_dot_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+    if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+        return [
+            scalar_dot(q, v0),
+            scalar_dot(q, v1),
+            scalar_dot(q, v2),
+            scalar_dot(q, v3),
+        ];
+    }
+    let len = q.len().min(v0.len());
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+
+    for i in 0..len {
+        let qv = q[i];
+        a0 += qv * v0[i];
+        a1 += qv * v1[i];
+        a2 += qv * v2[i];
+        a3 += qv * v3[i];
+    }
+    [a0, a1, a2, a3]
+}
+
+/// Scalar 1×4 squared L2 distance.
+#[inline]
+pub fn scalar_l2_sq_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+    if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+        return [
+            scalar_l2_sq(q, v0),
+            scalar_l2_sq(q, v1),
+            scalar_l2_sq(q, v2),
+            scalar_l2_sq(q, v3),
+        ];
+    }
+    let len = q.len().min(v0.len());
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+
+    for i in 0..len {
+        let qv = q[i];
+        let d0 = qv - v0[i];
+        let d1 = qv - v1[i];
+        let d2 = qv - v2[i];
+        let d3 = qv - v3[i];
+        a0 += d0 * d0;
+        a1 += d1 * d1;
+        a2 += d2 * d2;
+        a3 += d3 * d3;
+    }
+    [a0, a1, a2, a3]
+}
+
+/// Scalar quantized dot product `sum((q[i] as i32) * (v[i] as i32))`.
+#[inline]
+pub fn scalar_sq8_dot(q: &[i16], v: &[i8]) -> i32 {
+    let len = q.len().min(v.len());
+    let mut acc0 = 0i32;
+    let mut acc1 = 0i32;
+    let mut acc2 = 0i32;
+    let mut acc3 = 0i32;
+
+    let (q_chunks, q_rest) = q[..len].as_chunks::<4>();
+    let (v_chunks, v_rest) = v[..len].as_chunks::<4>();
+
+    for (x, y) in q_chunks.iter().zip(v_chunks) {
+        acc0 = acc0.wrapping_add((x[0] as i32) * (y[0] as i32));
+        acc1 = acc1.wrapping_add((x[1] as i32) * (y[1] as i32));
+        acc2 = acc2.wrapping_add((x[2] as i32) * (y[2] as i32));
+        acc3 = acc3.wrapping_add((x[3] as i32) * (y[3] as i32));
+    }
+
+    let mut total = acc0
+        .wrapping_add(acc1)
+        .wrapping_add(acc2.wrapping_add(acc3));
+    for (&x, &y) in q_rest.iter().zip(v_rest) {
+        total = total.wrapping_add((x as i32) * (y as i32));
+    }
+    total
+}
+
+/// Scalar 1×4 quantized dot product.
+#[inline]
+pub fn scalar_sq8_dot_1x4(q: &[i16], v0: &[i8], v1: &[i8], v2: &[i8], v3: &[i8]) -> [i32; 4] {
+    if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+        return [
+            scalar_sq8_dot(q, v0),
+            scalar_sq8_dot(q, v1),
+            scalar_sq8_dot(q, v2),
+            scalar_sq8_dot(q, v3),
+        ];
+    }
+    let len = q.len().min(v0.len());
+    let mut a0 = 0i32;
+    let mut a1 = 0i32;
+    let mut a2 = 0i32;
+    let mut a3 = 0i32;
+
+    for i in 0..len {
+        let qv = q[i] as i32;
+        a0 = a0.wrapping_add(qv * (v0[i] as i32));
+        a1 = a1.wrapping_add(qv * (v1[i] as i32));
+        a2 = a2.wrapping_add(qv * (v2[i] as i32));
+        a3 = a3.wrapping_add(qv * (v3[i] as i32));
+    }
+    [a0, a1, a2, a3]
+}
+
 // ---------------------------------------------------------------------------
 // wasm32 + simd128
 // ---------------------------------------------------------------------------
@@ -154,14 +267,16 @@ mod imp {
     // emits the SIMD instruction directly — so the kernel bodies need no
     // `unsafe` at all.
     use core::arch::wasm32::{
-        f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat, f32x4_sub, v128, v128_load,
+        f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat, f32x4_sub, i16x8_extend_high_i8x16,
+        i16x8_extend_low_i8x16, i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, i32x4_splat, v128,
+        v128_load,
     };
 
     pub fn name() -> &'static str {
         "wasm-simd128"
     }
 
-    /// Horizontal sum of four lanes.
+    /// Horizontal sum of four f32 lanes.
     #[inline]
     fn hadd(v: v128) -> f32 {
         let hi = f32x4_extract_lane::<2>(v) + f32x4_extract_lane::<3>(v);
@@ -169,12 +284,25 @@ mod imp {
         lo + hi
     }
 
+    /// Horizontal sum of four i32 lanes.
+    #[inline]
+    fn hadd_i32(v: v128) -> i32 {
+        let lo = i32x4_extract_lane::<0>(v).wrapping_add(i32x4_extract_lane::<1>(v));
+        let hi = i32x4_extract_lane::<2>(v).wrapping_add(i32x4_extract_lane::<3>(v));
+        lo.wrapping_add(hi)
+    }
+
     /// Load four f32 as one `v128`.
     #[inline]
     fn load16(ptr: *const f32) -> v128 {
-        // SAFETY: caller guarantees 16 readable bytes at `ptr`. Every call site
-        // passes a pointer into a `as_chunks::<4>()` result, so the
-        // four lanes are always in bounds.
+        // SAFETY: caller guarantees 16 readable bytes at `ptr`.
+        unsafe { v128_load(ptr as *const v128) }
+    }
+
+    /// Load 16 bytes (`[i8; 16]` or `[i16; 8]`) as one `v128`.
+    #[inline]
+    fn load_bytes16<T>(ptr: *const T) -> v128 {
+        // SAFETY: caller guarantees 16 readable bytes at `ptr`.
         unsafe { v128_load(ptr as *const v128) }
     }
 
@@ -243,27 +371,30 @@ mod imp {
         let len = a.len().min(b.len());
         let mut acc0 = zero();
         let mut acc1 = zero();
+        let mut acc2 = zero();
+        let mut acc3 = zero();
 
-        let (chunks, a_rest) = a[..len].as_chunks::<8>();
-        let (b_chunks, b_rest) = b[..len].as_chunks::<8>();
+        let (chunks, a_rest) = a[..len].as_chunks::<16>();
+        let (b_chunks, b_rest) = b[..len].as_chunks::<16>();
 
         for (x, y) in chunks.iter().zip(b_chunks) {
-            // SAFETY: each chunk is exactly 8 f32; offsets 0 and 4 are both
-            // inside it.
+            // SAFETY: each chunk is 16 f32; offsets 0/4/8/12 stay in bounds.
             unsafe {
-                let x0 = load16(x.as_ptr());
-                let y0 = load16(y.as_ptr());
-                let d0 = sub(x0, y0);
+                let d0 = sub(load16(x.as_ptr()), load16(y.as_ptr()));
                 acc0 = add(acc0, mul(d0, d0));
 
-                let x1 = load16(x.as_ptr().add(4));
-                let y1 = load16(y.as_ptr().add(4));
-                let d1 = sub(x1, y1);
+                let d1 = sub(load16(x.as_ptr().add(4)), load16(y.as_ptr().add(4)));
                 acc1 = add(acc1, mul(d1, d1));
+
+                let d2 = sub(load16(x.as_ptr().add(8)), load16(y.as_ptr().add(8)));
+                acc2 = add(acc2, mul(d2, d2));
+
+                let d3 = sub(load16(x.as_ptr().add(12)), load16(y.as_ptr().add(12)));
+                acc3 = add(acc3, mul(d3, d3));
             }
         }
 
-        let mut total = hadd(add(acc0, acc1));
+        let mut total = hadd(add(add(acc0, acc1), add(acc2, acc3)));
         for (x, y) in a_rest.iter().zip(b_rest) {
             let d = x - y;
             total += d * d;
@@ -275,24 +406,199 @@ mod imp {
     pub fn norm_sq(a: &[f32]) -> f32 {
         let mut acc0 = zero();
         let mut acc1 = zero();
+        let mut acc2 = zero();
+        let mut acc3 = zero();
 
-        let (chunks, rest) = a.as_chunks::<8>();
+        let (chunks, rest) = a.as_chunks::<16>();
         for x in chunks {
-            // SAFETY: each chunk is exactly 8 f32; offsets 0 and 4 are inside.
+            // SAFETY: each chunk is 16 f32; offsets 0/4/8/12 stay in bounds.
             unsafe {
                 let v0 = load16(x.as_ptr());
                 acc0 = add(acc0, mul(v0, v0));
 
                 let v1 = load16(x.as_ptr().add(4));
                 acc1 = add(acc1, mul(v1, v1));
+
+                let v2 = load16(x.as_ptr().add(8));
+                acc2 = add(acc2, mul(v2, v2));
+
+                let v3 = load16(x.as_ptr().add(12));
+                acc3 = add(acc3, mul(v3, v3));
             }
         }
 
-        let mut total = hadd(add(acc0, acc1));
+        let mut total = hadd(add(add(acc0, acc1), add(acc2, acc3)));
         for &x in rest {
             total += x * x;
         }
         total
+    }
+
+    #[inline]
+    pub fn dot_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+            return [dot(q, v0), dot(q, v1), dot(q, v2), dot(q, v3)];
+        }
+        let len = q.len().min(v0.len());
+        let mut acc0 = zero();
+        let mut acc1 = zero();
+        let mut acc2 = zero();
+        let mut acc3 = zero();
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<4>();
+        let (c0, r0) = v0[..len].as_chunks::<4>();
+        let (c1, r1) = v1[..len].as_chunks::<4>();
+        let (c2, r2) = v2[..len].as_chunks::<4>();
+        let (c3, r3) = v3[..len].as_chunks::<4>();
+
+        for i in 0..q_chunks.len() {
+            let qv = load16(q_chunks[i].as_ptr());
+            acc0 = add(acc0, mul(qv, load16(c0[i].as_ptr())));
+            acc1 = add(acc1, mul(qv, load16(c1[i].as_ptr())));
+            acc2 = add(acc2, mul(qv, load16(c2[i].as_ptr())));
+            acc3 = add(acc3, mul(qv, load16(c3[i].as_ptr())));
+        }
+
+        let mut out = [hadd(acc0), hadd(acc1), hadd(acc2), hadd(acc3)];
+        for i in 0..q_rest.len() {
+            let qv = q_rest[i];
+            out[0] += qv * r0[i];
+            out[1] += qv * r1[i];
+            out[2] += qv * r2[i];
+            out[3] += qv * r3[i];
+        }
+        out
+    }
+
+    #[inline]
+    pub fn l2_sq_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+            return [l2_sq(q, v0), l2_sq(q, v1), l2_sq(q, v2), l2_sq(q, v3)];
+        }
+        let len = q.len().min(v0.len());
+        let mut acc0 = zero();
+        let mut acc1 = zero();
+        let mut acc2 = zero();
+        let mut acc3 = zero();
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<4>();
+        let (c0, r0) = v0[..len].as_chunks::<4>();
+        let (c1, r1) = v1[..len].as_chunks::<4>();
+        let (c2, r2) = v2[..len].as_chunks::<4>();
+        let (c3, r3) = v3[..len].as_chunks::<4>();
+
+        for i in 0..q_chunks.len() {
+            let qv = load16(q_chunks[i].as_ptr());
+            let d0 = sub(qv, load16(c0[i].as_ptr()));
+            let d1 = sub(qv, load16(c1[i].as_ptr()));
+            let d2 = sub(qv, load16(c2[i].as_ptr()));
+            let d3 = sub(qv, load16(c3[i].as_ptr()));
+            acc0 = add(acc0, mul(d0, d0));
+            acc1 = add(acc1, mul(d1, d1));
+            acc2 = add(acc2, mul(d2, d2));
+            acc3 = add(acc3, mul(d3, d3));
+        }
+
+        let mut out = [hadd(acc0), hadd(acc1), hadd(acc2), hadd(acc3)];
+        for i in 0..q_rest.len() {
+            let qv = q_rest[i];
+            let d0 = qv - r0[i];
+            let d1 = qv - r1[i];
+            let d2 = qv - r2[i];
+            let d3 = qv - r3[i];
+            out[0] += d0 * d0;
+            out[1] += d1 * d1;
+            out[2] += d2 * d2;
+            out[3] += d3 * d3;
+        }
+        out
+    }
+
+    #[inline]
+    pub fn sq8_dot(q: &[i16], v: &[i8]) -> i32 {
+        let len = q.len().min(v.len());
+        let mut acc0 = i32x4_splat(0);
+        let mut acc1 = i32x4_splat(0);
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<16>();
+        let (v_chunks, v_rest) = v[..len].as_chunks::<16>();
+
+        for (qc, vc) in q_chunks.iter().zip(v_chunks) {
+            let vb = load_bytes16(vc.as_ptr());
+            let v_lo = i16x8_extend_low_i8x16(vb);
+            let v_hi = i16x8_extend_high_i8x16(vb);
+            let q_lo = load_bytes16(qc.as_ptr());
+            // SAFETY: `qc` has 16 i16; offset 8 points to the upper 8 i16.
+            let q_hi = load_bytes16(unsafe { qc.as_ptr().add(8) });
+            acc0 = i32x4_add(acc0, i32x4_dot_i16x8(q_lo, v_lo));
+            acc1 = i32x4_add(acc1, i32x4_dot_i16x8(q_hi, v_hi));
+        }
+
+        let mut total = hadd_i32(i32x4_add(acc0, acc1));
+        for (&x, &y) in q_rest.iter().zip(v_rest) {
+            total = total.wrapping_add((x as i32) * (y as i32));
+        }
+        total
+    }
+
+    #[inline]
+    pub fn sq8_dot_1x4(q: &[i16], v0: &[i8], v1: &[i8], v2: &[i8], v3: &[i8]) -> [i32; 4] {
+        if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+            return [
+                sq8_dot(q, v0),
+                sq8_dot(q, v1),
+                sq8_dot(q, v2),
+                sq8_dot(q, v3),
+            ];
+        }
+        let len = q.len().min(v0.len());
+        let mut acc0 = i32x4_splat(0);
+        let mut acc1 = i32x4_splat(0);
+        let mut acc2 = i32x4_splat(0);
+        let mut acc3 = i32x4_splat(0);
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<16>();
+        let (c0, r0) = v0[..len].as_chunks::<16>();
+        let (c1, r1) = v1[..len].as_chunks::<16>();
+        let (c2, r2) = v2[..len].as_chunks::<16>();
+        let (c3, r3) = v3[..len].as_chunks::<16>();
+
+        for i in 0..q_chunks.len() {
+            let q_lo = load_bytes16(q_chunks[i].as_ptr());
+            // SAFETY: `q_chunks[i]` has 16 i16; offset 8 is in bounds.
+            let q_hi = load_bytes16(unsafe { q_chunks[i].as_ptr().add(8) });
+
+            let b0 = load_bytes16(c0[i].as_ptr());
+            acc0 = i32x4_add(acc0, i32x4_dot_i16x8(q_lo, i16x8_extend_low_i8x16(b0)));
+            acc0 = i32x4_add(acc0, i32x4_dot_i16x8(q_hi, i16x8_extend_high_i8x16(b0)));
+
+            let b1 = load_bytes16(c1[i].as_ptr());
+            acc1 = i32x4_add(acc1, i32x4_dot_i16x8(q_lo, i16x8_extend_low_i8x16(b1)));
+            acc1 = i32x4_add(acc1, i32x4_dot_i16x8(q_hi, i16x8_extend_high_i8x16(b1)));
+
+            let b2 = load_bytes16(c2[i].as_ptr());
+            acc2 = i32x4_add(acc2, i32x4_dot_i16x8(q_lo, i16x8_extend_low_i8x16(b2)));
+            acc2 = i32x4_add(acc2, i32x4_dot_i16x8(q_hi, i16x8_extend_high_i8x16(b2)));
+
+            let b3 = load_bytes16(c3[i].as_ptr());
+            acc3 = i32x4_add(acc3, i32x4_dot_i16x8(q_lo, i16x8_extend_low_i8x16(b3)));
+            acc3 = i32x4_add(acc3, i32x4_dot_i16x8(q_hi, i16x8_extend_high_i8x16(b3)));
+        }
+
+        let mut out = [
+            hadd_i32(acc0),
+            hadd_i32(acc1),
+            hadd_i32(acc2),
+            hadd_i32(acc3),
+        ];
+        for i in 0..q_rest.len() {
+            let qv = q_rest[i] as i32;
+            out[0] = out[0].wrapping_add(qv * (r0[i] as i32));
+            out[1] = out[1].wrapping_add(qv * (r1[i] as i32));
+            out[2] = out[2].wrapping_add(qv * (r2[i] as i32));
+            out[3] = out[3].wrapping_add(qv * (r3[i] as i32));
+        }
+        out
     }
 }
 
@@ -363,6 +669,46 @@ mod imp {
             unsafe { avx2_norm_sq(a) }
         } else {
             super::scalar_norm_sq(a)
+        }
+    }
+
+    #[inline]
+    pub fn dot_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        if level() == AVX2 {
+            // SAFETY: guarded by the runtime AVX2+FMA check above.
+            unsafe { avx2_dot_1x4(q, v0, v1, v2, v3) }
+        } else {
+            super::scalar_dot_1x4(q, v0, v1, v2, v3)
+        }
+    }
+
+    #[inline]
+    pub fn l2_sq_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        if level() == AVX2 {
+            // SAFETY: guarded by the runtime AVX2+FMA check above.
+            unsafe { avx2_l2_sq_1x4(q, v0, v1, v2, v3) }
+        } else {
+            super::scalar_l2_sq_1x4(q, v0, v1, v2, v3)
+        }
+    }
+
+    #[inline]
+    pub fn sq8_dot(q: &[i16], v: &[i8]) -> i32 {
+        if level() == AVX2 {
+            // SAFETY: guarded by the runtime AVX2+FMA check above.
+            unsafe { avx2_sq8_dot(q, v) }
+        } else {
+            super::scalar_sq8_dot(q, v)
+        }
+    }
+
+    #[inline]
+    pub fn sq8_dot_1x4(q: &[i16], v0: &[i8], v1: &[i8], v2: &[i8], v3: &[i8]) -> [i32; 4] {
+        if level() == AVX2 {
+            // SAFETY: guarded by the runtime AVX2+FMA check above.
+            unsafe { avx2_sq8_dot_1x4(q, v0, v1, v2, v3) }
+        } else {
+            super::scalar_sq8_dot_1x4(q, v0, v1, v2, v3)
         }
     }
 
@@ -559,6 +905,210 @@ mod imp {
         let total = _mm_add_ss(sums, shuf2);
         _mm_cvtss_f32(total)
     }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+        use std::arch::x86_64::*;
+
+        let hi = _mm256_extracti128_si256(v, 1);
+        let lo = _mm256_castsi256_si128(v);
+        let sum128 = _mm_add_epi32(lo, hi);
+        let shuf = _mm_shuffle_epi32(sum128, 0b01_00_11_10);
+        let sum64 = _mm_add_epi32(sum128, shuf);
+        let shuf2 = _mm_shuffle_epi32(sum64, 0b00_00_00_01);
+        let total = _mm_add_epi32(sum64, shuf2);
+        _mm_cvtsi128_si32(total)
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn avx2_dot_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        unsafe {
+            if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+                return [
+                    avx2_dot(q, v0),
+                    avx2_dot(q, v1),
+                    avx2_dot(q, v2),
+                    avx2_dot(q, v3),
+                ];
+            }
+            let len = q.len().min(v0.len());
+            let mut acc0 = zero();
+            let mut acc1 = zero();
+            let mut acc2 = zero();
+            let mut acc3 = zero();
+
+            let (q_chunks, q_rest) = q[..len].as_chunks::<8>();
+            let (c0, r0) = v0[..len].as_chunks::<8>();
+            let (c1, r1) = v1[..len].as_chunks::<8>();
+            let (c2, r2) = v2[..len].as_chunks::<8>();
+            let (c3, r3) = v3[..len].as_chunks::<8>();
+
+            for i in 0..q_chunks.len() {
+                let qv = loadu(q_chunks[i].as_ptr());
+                acc0 = fmadd(qv, loadu(c0[i].as_ptr()), acc0);
+                acc1 = fmadd(qv, loadu(c1[i].as_ptr()), acc1);
+                acc2 = fmadd(qv, loadu(c2[i].as_ptr()), acc2);
+                acc3 = fmadd(qv, loadu(c3[i].as_ptr()), acc3);
+            }
+
+            let mut out = [hsum_ps(acc0), hsum_ps(acc1), hsum_ps(acc2), hsum_ps(acc3)];
+            for i in 0..q_rest.len() {
+                let qv = q_rest[i];
+                out[0] += qv * r0[i];
+                out[1] += qv * r1[i];
+                out[2] += qv * r2[i];
+                out[3] += qv * r3[i];
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn avx2_l2_sq_1x4(
+        q: &[f32],
+        v0: &[f32],
+        v1: &[f32],
+        v2: &[f32],
+        v3: &[f32],
+    ) -> [f32; 4] {
+        unsafe {
+            if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+                return [
+                    avx2_l2_sq(q, v0),
+                    avx2_l2_sq(q, v1),
+                    avx2_l2_sq(q, v2),
+                    avx2_l2_sq(q, v3),
+                ];
+            }
+            let len = q.len().min(v0.len());
+            let mut acc0 = zero();
+            let mut acc1 = zero();
+            let mut acc2 = zero();
+            let mut acc3 = zero();
+
+            let (q_chunks, q_rest) = q[..len].as_chunks::<8>();
+            let (c0, r0) = v0[..len].as_chunks::<8>();
+            let (c1, r1) = v1[..len].as_chunks::<8>();
+            let (c2, r2) = v2[..len].as_chunks::<8>();
+            let (c3, r3) = v3[..len].as_chunks::<8>();
+
+            for i in 0..q_chunks.len() {
+                let qv = loadu(q_chunks[i].as_ptr());
+                let d0 = sub(qv, loadu(c0[i].as_ptr()));
+                acc0 = fmadd(d0, d0, acc0);
+                let d1 = sub(qv, loadu(c1[i].as_ptr()));
+                acc1 = fmadd(d1, d1, acc1);
+                let d2 = sub(qv, loadu(c2[i].as_ptr()));
+                acc2 = fmadd(d2, d2, acc2);
+                let d3 = sub(qv, loadu(c3[i].as_ptr()));
+                acc3 = fmadd(d3, d3, acc3);
+            }
+
+            let mut out = [hsum_ps(acc0), hsum_ps(acc1), hsum_ps(acc2), hsum_ps(acc3)];
+            for i in 0..q_rest.len() {
+                let qv = q_rest[i];
+                let d0 = qv - r0[i];
+                let d1 = qv - r1[i];
+                let d2 = qv - r2[i];
+                let d3 = qv - r3[i];
+                out[0] += d0 * d0;
+                out[1] += d1 * d1;
+                out[2] += d2 * d2;
+                out[3] += d3 * d3;
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_sq8_dot(q: &[i16], v: &[i8]) -> i32 {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let len = q.len().min(v.len());
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+
+            let (q_chunks, q_rest) = q[..len].as_chunks::<32>();
+            let (v_chunks, v_rest) = v[..len].as_chunks::<32>();
+
+            for (qc, vc) in q_chunks.iter().zip(v_chunks) {
+                let q0 = _mm256_loadu_si256(qc.as_ptr() as *const __m256i);
+                let v0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(vc.as_ptr() as *const __m128i));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(q0, v0));
+
+                let q1 = _mm256_loadu_si256(qc.as_ptr().add(16) as *const __m256i);
+                let v1 =
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(vc.as_ptr().add(16) as *const __m128i));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(q1, v1));
+            }
+
+            let mut total = hsum_epi32(_mm256_add_epi32(acc0, acc1));
+            for (&x, &y) in q_rest.iter().zip(v_rest) {
+                total = total.wrapping_add((x as i32) * (y as i32));
+            }
+            total
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_sq8_dot_1x4(q: &[i16], v0: &[i8], v1: &[i8], v2: &[i8], v3: &[i8]) -> [i32; 4] {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+                return [
+                    avx2_sq8_dot(q, v0),
+                    avx2_sq8_dot(q, v1),
+                    avx2_sq8_dot(q, v2),
+                    avx2_sq8_dot(q, v3),
+                ];
+            }
+            let len = q.len().min(v0.len());
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            let mut acc2 = _mm256_setzero_si256();
+            let mut acc3 = _mm256_setzero_si256();
+
+            let (q_chunks, q_rest) = q[..len].as_chunks::<16>();
+            let (c0, r0) = v0[..len].as_chunks::<16>();
+            let (c1, r1) = v1[..len].as_chunks::<16>();
+            let (c2, r2) = v2[..len].as_chunks::<16>();
+            let (c3, r3) = v3[..len].as_chunks::<16>();
+
+            for i in 0..q_chunks.len() {
+                let qv = _mm256_loadu_si256(q_chunks[i].as_ptr() as *const __m256i);
+
+                let b0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(c0[i].as_ptr() as *const __m128i));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(qv, b0));
+
+                let b1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(c1[i].as_ptr() as *const __m128i));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(qv, b1));
+
+                let b2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(c2[i].as_ptr() as *const __m128i));
+                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(qv, b2));
+
+                let b3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(c3[i].as_ptr() as *const __m128i));
+                acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(qv, b3));
+            }
+
+            let mut out = [
+                hsum_epi32(acc0),
+                hsum_epi32(acc1),
+                hsum_epi32(acc2),
+                hsum_epi32(acc3),
+            ];
+            for i in 0..q_rest.len() {
+                let qv = q_rest[i] as i32;
+                out[0] = out[0].wrapping_add(qv * (r0[i] as i32));
+                out[1] = out[1].wrapping_add(qv * (r1[i] as i32));
+                out[2] = out[2].wrapping_add(qv * (r2[i] as i32));
+                out[3] = out[3].wrapping_add(qv * (r3[i] as i32));
+            }
+            out
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -629,22 +1179,28 @@ mod imp {
         let len = a.len().min(b.len());
         let mut acc0 = unsafe { vdupq_n_f32(0.0) };
         let mut acc1 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc2 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc3 = unsafe { vdupq_n_f32(0.0) };
 
-        let (chunks, a_rest) = a[..len].as_chunks::<8>();
-        let (b_chunks, b_rest) = b[..len].as_chunks::<8>();
+        let (chunks, a_rest) = a[..len].as_chunks::<16>();
+        let (b_chunks, b_rest) = b[..len].as_chunks::<16>();
 
         for (x, y) in chunks.iter().zip(b_chunks) {
-            // SAFETY: 8 f32 = 32 bytes available in each chunk.
+            // SAFETY: 16 f32 = 64 bytes available in each chunk.
             unsafe {
                 let d0 = vsubq_f32(vld1q_f32(x.as_ptr()), vld1q_f32(y.as_ptr()));
                 acc0 = vfmaq_f32(acc0, d0, d0);
                 let d1 = vsubq_f32(vld1q_f32(x.as_ptr().add(4)), vld1q_f32(y.as_ptr().add(4)));
                 acc1 = vfmaq_f32(acc1, d1, d1);
+                let d2 = vsubq_f32(vld1q_f32(x.as_ptr().add(8)), vld1q_f32(y.as_ptr().add(8)));
+                acc2 = vfmaq_f32(acc2, d2, d2);
+                let d3 = vsubq_f32(vld1q_f32(x.as_ptr().add(12)), vld1q_f32(y.as_ptr().add(12)));
+                acc3 = vfmaq_f32(acc3, d3, d3);
             }
         }
 
         // SAFETY: register arithmetic only.
-        let mut total = unsafe { hadd(vaddq_f32(acc0, acc1)) };
+        let mut total = unsafe { hadd(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3))) };
         for (x, y) in a_rest.iter().zip(b_rest) {
             let d = x - y;
             total += d * d;
@@ -656,24 +1212,232 @@ mod imp {
     pub fn norm_sq(a: &[f32]) -> f32 {
         let mut acc0 = unsafe { vdupq_n_f32(0.0) };
         let mut acc1 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc2 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc3 = unsafe { vdupq_n_f32(0.0) };
 
-        let (chunks, rest) = a.as_chunks::<8>();
+        let (chunks, rest) = a.as_chunks::<16>();
         for x in chunks {
-            // SAFETY: 8 f32 = 32 bytes available in this chunk.
+            // SAFETY: 16 f32 = 64 bytes available in this chunk.
             unsafe {
                 let v0 = vld1q_f32(x.as_ptr());
                 acc0 = vfmaq_f32(acc0, v0, v0);
                 let v1 = vld1q_f32(x.as_ptr().add(4));
                 acc1 = vfmaq_f32(acc1, v1, v1);
+                let v2 = vld1q_f32(x.as_ptr().add(8));
+                acc2 = vfmaq_f32(acc2, v2, v2);
+                let v3 = vld1q_f32(x.as_ptr().add(12));
+                acc3 = vfmaq_f32(acc3, v3, v3);
             }
         }
 
         // SAFETY: register arithmetic only.
-        let mut total = unsafe { hadd(vaddq_f32(acc0, acc1)) };
+        let mut total = unsafe { hadd(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3))) };
         for &x in rest {
             total += x * x;
         }
         total
+    }
+
+    #[inline]
+    pub fn dot_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+            return [dot(q, v0), dot(q, v1), dot(q, v2), dot(q, v3)];
+        }
+        let len = q.len().min(v0.len());
+        let mut acc0 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc1 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc2 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc3 = unsafe { vdupq_n_f32(0.0) };
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<4>();
+        let (c0, r0) = v0[..len].as_chunks::<4>();
+        let (c1, r1) = v1[..len].as_chunks::<4>();
+        let (c2, r2) = v2[..len].as_chunks::<4>();
+        let (c3, r3) = v3[..len].as_chunks::<4>();
+
+        for i in 0..q_chunks.len() {
+            // SAFETY: each chunk holds 4 f32.
+            unsafe {
+                let qv = vld1q_f32(q_chunks[i].as_ptr());
+                acc0 = vfmaq_f32(acc0, qv, vld1q_f32(c0[i].as_ptr()));
+                acc1 = vfmaq_f32(acc1, qv, vld1q_f32(c1[i].as_ptr()));
+                acc2 = vfmaq_f32(acc2, qv, vld1q_f32(c2[i].as_ptr()));
+                acc3 = vfmaq_f32(acc3, qv, vld1q_f32(c3[i].as_ptr()));
+            }
+        }
+
+        let mut out = [hadd(acc0), hadd(acc1), hadd(acc2), hadd(acc3)];
+        for i in 0..q_rest.len() {
+            let qv = q_rest[i];
+            out[0] += qv * r0[i];
+            out[1] += qv * r1[i];
+            out[2] += qv * r2[i];
+            out[3] += qv * r3[i];
+        }
+        out
+    }
+
+    #[inline]
+    pub fn l2_sq_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+            return [l2_sq(q, v0), l2_sq(q, v1), l2_sq(q, v2), l2_sq(q, v3)];
+        }
+        let len = q.len().min(v0.len());
+        let mut acc0 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc1 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc2 = unsafe { vdupq_n_f32(0.0) };
+        let mut acc3 = unsafe { vdupq_n_f32(0.0) };
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<4>();
+        let (c0, r0) = v0[..len].as_chunks::<4>();
+        let (c1, r1) = v1[..len].as_chunks::<4>();
+        let (c2, r2) = v2[..len].as_chunks::<4>();
+        let (c3, r3) = v3[..len].as_chunks::<4>();
+
+        for i in 0..q_chunks.len() {
+            // SAFETY: each chunk holds 4 f32.
+            unsafe {
+                let qv = vld1q_f32(q_chunks[i].as_ptr());
+                let d0 = vsubq_f32(qv, vld1q_f32(c0[i].as_ptr()));
+                acc0 = vfmaq_f32(acc0, d0, d0);
+                let d1 = vsubq_f32(qv, vld1q_f32(c1[i].as_ptr()));
+                acc1 = vfmaq_f32(acc1, d1, d1);
+                let d2 = vsubq_f32(qv, vld1q_f32(c2[i].as_ptr()));
+                acc2 = vfmaq_f32(acc2, d2, d2);
+                let d3 = vsubq_f32(qv, vld1q_f32(c3[i].as_ptr()));
+                acc3 = vfmaq_f32(acc3, d3, d3);
+            }
+        }
+
+        let mut out = [hadd(acc0), hadd(acc1), hadd(acc2), hadd(acc3)];
+        for i in 0..q_rest.len() {
+            let qv = q_rest[i];
+            let d0 = qv - r0[i];
+            let d1 = qv - r1[i];
+            let d2 = qv - r2[i];
+            let d3 = qv - r3[i];
+            out[0] += d0 * d0;
+            out[1] += d1 * d1;
+            out[2] += d2 * d2;
+            out[3] += d3 * d3;
+        }
+        out
+    }
+
+    #[inline]
+    pub fn sq8_dot(q: &[i16], v: &[i8]) -> i32 {
+        let len = q.len().min(v.len());
+        let mut acc0 = unsafe { vdupq_n_s32(0) };
+        let mut acc1 = unsafe { vdupq_n_s32(0) };
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<16>();
+        let (v_chunks, v_rest) = v[..len].as_chunks::<16>();
+
+        for (qc, vc) in q_chunks.iter().zip(v_chunks) {
+            // SAFETY: `qc` has 16 i16, `vc` has 16 i8.
+            unsafe {
+                let vb = vld1q_s8(vc.as_ptr());
+                let v_lo = vmovl_s8(vget_low_s8(vb));
+                let v_hi = vmovl_high_s8(vb);
+                let q_lo = vld1q_s16(qc.as_ptr());
+                let q_hi = vld1q_s16(qc.as_ptr().add(8));
+
+                acc0 = vmlal_s16(acc0, vget_low_s16(q_lo), vget_low_s16(v_lo));
+                acc0 = vmlal_high_s16(acc0, q_lo, v_lo);
+                acc1 = vmlal_s16(acc1, vget_low_s16(q_hi), vget_low_s16(v_hi));
+                acc1 = vmlal_high_s16(acc1, q_hi, v_hi);
+            }
+        }
+
+        // SAFETY: register arithmetic only.
+        let mut total = unsafe { vaddvq_s32(vaddq_s32(acc0, acc1)) };
+        for (&x, &y) in q_rest.iter().zip(v_rest) {
+            total = total.wrapping_add((x as i32) * (y as i32));
+        }
+        total
+    }
+
+    #[inline]
+    pub fn sq8_dot_1x4(q: &[i16], v0: &[i8], v1: &[i8], v2: &[i8], v3: &[i8]) -> [i32; 4] {
+        if v0.len() != v1.len() || v1.len() != v2.len() || v2.len() != v3.len() {
+            return [
+                sq8_dot(q, v0),
+                sq8_dot(q, v1),
+                sq8_dot(q, v2),
+                sq8_dot(q, v3),
+            ];
+        }
+        let len = q.len().min(v0.len());
+        let mut acc0 = unsafe { vdupq_n_s32(0) };
+        let mut acc1 = unsafe { vdupq_n_s32(0) };
+        let mut acc2 = unsafe { vdupq_n_s32(0) };
+        let mut acc3 = unsafe { vdupq_n_s32(0) };
+
+        let (q_chunks, q_rest) = q[..len].as_chunks::<16>();
+        let (c0, r0) = v0[..len].as_chunks::<16>();
+        let (c1, r1) = v1[..len].as_chunks::<16>();
+        let (c2, r2) = v2[..len].as_chunks::<16>();
+        let (c3, r3) = v3[..len].as_chunks::<16>();
+
+        for i in 0..q_chunks.len() {
+            // SAFETY: each chunk holds 16 elements.
+            unsafe {
+                let q_lo = vld1q_s16(q_chunks[i].as_ptr());
+                let q_hi = vld1q_s16(q_chunks[i].as_ptr().add(8));
+                let q_lo_low = vget_low_s16(q_lo);
+                let q_hi_low = vget_low_s16(q_hi);
+
+                let b0 = vld1q_s8(c0[i].as_ptr());
+                let b0_lo = vmovl_s8(vget_low_s8(b0));
+                let b0_hi = vmovl_high_s8(b0);
+                acc0 = vmlal_s16(acc0, q_lo_low, vget_low_s16(b0_lo));
+                acc0 = vmlal_high_s16(acc0, q_lo, b0_lo);
+                acc0 = vmlal_s16(acc0, q_hi_low, vget_low_s16(b0_hi));
+                acc0 = vmlal_high_s16(acc0, q_hi, b0_hi);
+
+                let b1 = vld1q_s8(c1[i].as_ptr());
+                let b1_lo = vmovl_s8(vget_low_s8(b1));
+                let b1_hi = vmovl_high_s8(b1);
+                acc1 = vmlal_s16(acc1, q_lo_low, vget_low_s16(b1_lo));
+                acc1 = vmlal_high_s16(acc1, q_lo, b1_lo);
+                acc1 = vmlal_s16(acc1, q_hi_low, vget_low_s16(b1_hi));
+                acc1 = vmlal_high_s16(acc1, q_hi, b1_hi);
+
+                let b2 = vld1q_s8(c2[i].as_ptr());
+                let b2_lo = vmovl_s8(vget_low_s8(b2));
+                let b2_hi = vmovl_high_s8(b2);
+                acc2 = vmlal_s16(acc2, q_lo_low, vget_low_s16(b2_lo));
+                acc2 = vmlal_high_s16(acc2, q_lo, b2_lo);
+                acc2 = vmlal_s16(acc2, q_hi_low, vget_low_s16(b2_hi));
+                acc2 = vmlal_high_s16(acc2, q_hi, b2_hi);
+
+                let b3 = vld1q_s8(c3[i].as_ptr());
+                let b3_lo = vmovl_s8(vget_low_s8(b3));
+                let b3_hi = vmovl_high_s8(b3);
+                acc3 = vmlal_s16(acc3, q_lo_low, vget_low_s16(b3_lo));
+                acc3 = vmlal_high_s16(acc3, q_lo, b3_lo);
+                acc3 = vmlal_s16(acc3, q_hi_low, vget_low_s16(b3_hi));
+                acc3 = vmlal_high_s16(acc3, q_hi, b3_hi);
+            }
+        }
+
+        // SAFETY: register arithmetic only.
+        let mut out = unsafe {
+            [
+                vaddvq_s32(acc0),
+                vaddvq_s32(acc1),
+                vaddvq_s32(acc2),
+                vaddvq_s32(acc3),
+            ]
+        };
+        for i in 0..q_rest.len() {
+            let qv = q_rest[i] as i32;
+            out[0] = out[0].wrapping_add(qv * (r0[i] as i32));
+            out[1] = out[1].wrapping_add(qv * (r1[i] as i32));
+            out[2] = out[2].wrapping_add(qv * (r2[i] as i32));
+            out[3] = out[3].wrapping_add(qv * (r3[i] as i32));
+        }
+        out
     }
 }
 
@@ -705,6 +1469,26 @@ mod imp {
     pub fn norm_sq(a: &[f32]) -> f32 {
         super::scalar_norm_sq(a)
     }
+
+    #[inline]
+    pub fn dot_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        super::scalar_dot_1x4(q, v0, v1, v2, v3)
+    }
+
+    #[inline]
+    pub fn l2_sq_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+        super::scalar_l2_sq_1x4(q, v0, v1, v2, v3)
+    }
+
+    #[inline]
+    pub fn sq8_dot(q: &[i16], v: &[i8]) -> i32 {
+        super::scalar_sq8_dot(q, v)
+    }
+
+    #[inline]
+    pub fn sq8_dot_1x4(q: &[i16], v0: &[i8], v1: &[i8], v2: &[i8], v3: &[i8]) -> [i32; 4] {
+        super::scalar_sq8_dot_1x4(q, v0, v1, v2, v3)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -715,6 +1499,13 @@ mod imp {
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     imp::dot(a, b)
+}
+
+/// Batched 1×4 dot product: `[dot(q, v0), dot(q, v1), dot(q, v2), dot(q, v3)]`.
+/// Keeps `q` in SIMD registers across all four rows.
+#[inline]
+pub fn dot_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+    imp::dot_1x4(q, v0, v1, v2, v3)
 }
 
 /// Squared Euclidean distance, `sum((a_i - b_i)^2)`.
@@ -729,10 +1520,28 @@ pub fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
     imp::l2_sq(a, b)
 }
 
+/// Batched 1×4 squared Euclidean distance.
+#[inline]
+pub fn l2_sq_1x4(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32; 4] {
+    imp::l2_sq_1x4(q, v0, v1, v2, v3)
+}
+
 /// `sum(v_i^2)`, i.e. the squared L2 norm.
 #[inline]
 pub fn norm_sq(v: &[f32]) -> f32 {
     imp::norm_sq(v)
+}
+
+/// Quantized SQ8 dot product: `sum((q[i] as i32) * (v[i] as i32))`.
+#[inline]
+pub fn sq8_dot(q: &[i16], v: &[i8]) -> i32 {
+    imp::sq8_dot(q, v)
+}
+
+/// Batched 1×4 quantized SQ8 dot product.
+#[inline]
+pub fn sq8_dot_1x4(q: &[i16], v0: &[i8], v1: &[i8], v2: &[i8], v3: &[i8]) -> [i32; 4] {
+    imp::sq8_dot_1x4(q, v0, v1, v2, v3)
 }
 
 /// Euclidean distance, `sqrt(l2_sq(a, b))`.
@@ -973,5 +1782,87 @@ mod tests {
         let b = vec![2.0f32, 0.0, 0.0, 0.0];
         let s = score(Distance::DotProduct, &a, &b, 0.0, 0.0);
         assert_eq!(s, -2.0);
+    }
+
+    #[test]
+    fn batched_1x4_matches_scalar_across_lengths() {
+        for len in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 127, 384, 1024,
+        ] {
+            let q = pseudo(0x1111_2222, len);
+            let v0 = pseudo(0x3333_4444, len);
+            let v1 = pseudo(0x5555_6666, len);
+            let v2 = pseudo(0x7777_8888, len);
+            let v3 = pseudo(0x9999_AAAA, len);
+
+            let got_dot = dot_1x4(&q, &v0, &v1, &v2, &v3);
+            let want_dot = scalar_dot_1x4(&q, &v0, &v1, &v2, &v3);
+            let got_l2 = l2_sq_1x4(&q, &v0, &v1, &v2, &v3);
+            let want_l2 = scalar_l2_sq_1x4(&q, &v0, &v1, &v2, &v3);
+
+            for lane in 0..4 {
+                assert_close(got_dot[lane], want_dot[lane], len.max(1));
+                assert_close(got_l2[lane], want_l2[lane], len.max(1));
+            }
+        }
+    }
+
+    #[test]
+    fn sq8_dot_and_1x4_are_exact_against_scalar() {
+        fn pseudo_i16(seed: u64, len: usize) -> Vec<i16> {
+            let mut state = seed | 1;
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    ((state >> 48) as i16) % 256 - 128
+                })
+                .collect()
+        }
+
+        fn pseudo_i8(seed: u64, len: usize) -> Vec<i8> {
+            let mut state = seed | 1;
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 56) as i8
+                })
+                .collect()
+        }
+
+        for len in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 127, 384, 1024,
+        ] {
+            let q = pseudo_i16(0xA1B2_C3D4, len);
+            let v0 = pseudo_i8(0x1001, len);
+            let v1 = pseudo_i8(0x2002, len);
+            let v2 = pseudo_i8(0x3003, len);
+            let v3 = pseudo_i8(0x4004, len);
+
+            assert_eq!(sq8_dot(&q, &v0), scalar_sq8_dot(&q, &v0), "len={len}");
+            assert_eq!(
+                sq8_dot_1x4(&q, &v0, &v1, &v2, &v3),
+                scalar_sq8_dot_1x4(&q, &v0, &v1, &v2, &v3),
+                "1x4 len={len}"
+            );
+        }
+
+        // Extremes: full i8 range (-128..=127) with wide i16 values.
+        let q_ext = vec![
+            -1000i16, 1000, -127, 127, 300, -300, 0, 1, -1, 512, -512, 255, -255, 128, -128, 42,
+            -99,
+        ];
+        let v_ext = vec![
+            -128i8, 127, -128, 127, -1, 1, 127, -128, 127, -128, 127, -128, 127, -128, 127, -128,
+            127,
+        ];
+        assert_eq!(sq8_dot(&q_ext, &v_ext), scalar_sq8_dot(&q_ext, &v_ext));
+        assert_eq!(
+            sq8_dot_1x4(&q_ext, &v_ext, &v_ext, &v_ext, &v_ext),
+            scalar_sq8_dot_1x4(&q_ext, &v_ext, &v_ext, &v_ext, &v_ext)
+        );
     }
 }
